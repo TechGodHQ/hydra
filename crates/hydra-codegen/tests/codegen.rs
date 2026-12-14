@@ -1,7 +1,13 @@
 //! Ported from iris-codegen's test suite, extended for hydra's config knob
 //! and location metadata.
 
-use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -2265,6 +2271,139 @@ fn lockfile_package_version(lock_text: &str, package: &str) -> String {
     panic!("workspace lockfile has no {package} entry");
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LockedPackage {
+    name: String,
+    version: String,
+    source: Option<String>,
+    checksum: Option<String>,
+}
+
+fn lockfile_packages(lock_text: &str) -> Vec<LockedPackage> {
+    let mut packages = Vec::new();
+    let mut current: Option<LockedPackage> = None;
+    for line in lock_text.lines().map(str::trim) {
+        if line == "[[package]]" {
+            if let Some(package) = current.take() {
+                packages.push(package);
+            }
+            current = Some(LockedPackage {
+                name: String::new(),
+                version: String::new(),
+                source: None,
+                checksum: None,
+            });
+            continue;
+        }
+        let Some(package) = current.as_mut() else {
+            continue;
+        };
+        if let Some(value) = line.strip_prefix("name = ") {
+            value.trim_matches('"').clone_into(&mut package.name);
+        } else if let Some(value) = line.strip_prefix("version = ") {
+            value.trim_matches('"').clone_into(&mut package.version);
+        } else if let Some(value) = line.strip_prefix("source = ") {
+            package.source = Some(value.trim_matches('"').to_owned());
+        } else if let Some(value) = line.strip_prefix("checksum = ") {
+            package.checksum = Some(value.trim_matches('"').to_owned());
+        }
+    }
+    if let Some(package) = current {
+        packages.push(package);
+    }
+    packages
+}
+
+/// Seed the scratch consumer lockfile from the workspace lock. Cargo prunes
+/// packages that are not in this manifest's dependency graph (offline) before
+/// the compile check runs with `--locked`, so the nested resolution can never
+/// select a different registry record than the workspace lock carries.
+fn raw_response_scratch_lock(name: &str, workspace_lock: &str) -> String {
+    let root = format!(
+        "[[package]]\nname = \"{name}\"\nversion = \"0.0.0\"\ndependencies = [\n \"axum\",\n \"serde_json\",\n]\n\n"
+    );
+    match workspace_lock.split_once("\n\n[[package]]") {
+        Some((header, packages)) => format!("{header}\n\n{root}[[package]]{packages}"),
+        None => panic!("workspace lockfile contains no package records"),
+    }
+}
+
+fn host_triple() -> String {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let output = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .expect("spawn rustc -vV for the host target triple");
+    assert!(output.status.success(), "rustc -vV must succeed");
+    let version = String::from_utf8_lossy(&output.stdout);
+    version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::to_owned)
+        .expect("rustc -vV must report the host target triple")
+}
+
+fn normalize_scratch_lock(crate_dir: &Path) {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let host = host_triple();
+    let output = std::process::Command::new(cargo)
+        .args([
+            "metadata",
+            "--offline",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            &host,
+        ])
+        .arg("--manifest-path")
+        .arg(crate_dir.join("Cargo.toml"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .expect("spawn cargo metadata for raw-response scratch consumer");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        output.status.success(),
+        "raw-response scratch lockfile normalization must succeed offline:\n{log}"
+    );
+}
+
+fn assert_scratch_lock_is_workspace_pinned(crate_dir: &Path, workspace_lock: &str) {
+    let scratch_lock =
+        fs::read_to_string(crate_dir.join("Cargo.lock")).expect("read generated scratch lockfile");
+    let workspace: BTreeMap<(String, String), LockedPackage> = lockfile_packages(workspace_lock)
+        .into_iter()
+        .map(|package| ((package.name.clone(), package.version.clone()), package))
+        .collect();
+    for package in lockfile_packages(&scratch_lock) {
+        let Some(source) = package.source.as_deref() else {
+            continue;
+        };
+        let key = (package.name.clone(), package.version.clone());
+        let workspace_package = workspace.get(&key).unwrap_or_else(|| {
+            panic!(
+                "scratch lockfile selected {} {} which is absent from the workspace lock",
+                package.name, package.version
+            )
+        });
+        assert_eq!(
+            workspace_package.source.as_deref(),
+            Some(source),
+            "scratch lockfile source drift for {} {}",
+            package.name,
+            package.version
+        );
+        assert_eq!(
+            workspace_package.checksum, package.checksum,
+            "scratch lockfile checksum drift for {} {}",
+            package.name, package.version
+        );
+    }
+}
+
 /// Materialize a scratch consumer crate that includes the committed generated
 /// raw-response module and binds a dispatcher with the requested return type.
 fn raw_response_consumer_scratch(
@@ -2309,15 +2448,19 @@ fn raw_response_consumer_scratch(
          generated_http::generated_router().with_state(RawResponseFixtureState)\n}}\n"
     );
     fs::write(src_dir.join("lib.rs"), lib_rs).expect("write scratch consumer lib.rs");
+
+    let workspace_lock = include_str!("../../../Cargo.lock");
+    fs::write(
+        crate_dir.join("Cargo.lock"),
+        raw_response_scratch_lock(name, workspace_lock),
+    )
+    .expect("seed scratch consumer lockfile from the workspace lock");
+    normalize_scratch_lock(&crate_dir);
+    assert_scratch_lock_is_workspace_pinned(&crate_dir, workspace_lock);
     crate_dir
 }
 
-fn check_raw_response_consumer(
-    name: &str,
-    dispatch_return_type: &str,
-    dispatch_body: &str,
-) -> (bool, String) {
-    let crate_dir = raw_response_consumer_scratch(name, dispatch_return_type, dispatch_body);
+fn run_raw_response_scratch_check(crate_dir: &Path) -> (bool, String) {
     let shared_target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -2326,10 +2469,11 @@ fn check_raw_response_consumer(
         .join("target");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let output = std::process::Command::new(cargo)
-        .args(["check", "--offline"])
+        .args(["check", "--offline", "--locked"])
         .arg("--manifest-path")
         .arg(crate_dir.join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", shared_target)
+        .env("CARGO_NET_OFFLINE", "true")
         .output()
         .expect("spawn nested cargo check for raw-response consumer");
     let log = format!(
@@ -2338,6 +2482,19 @@ fn check_raw_response_consumer(
         String::from_utf8_lossy(&output.stderr),
     );
     (output.status.success(), log)
+}
+
+fn check_raw_response_consumer(
+    name: &str,
+    dispatch_return_type: &str,
+    dispatch_body: &str,
+) -> (bool, String) {
+    let crate_dir = raw_response_consumer_scratch(name, dispatch_return_type, dispatch_body);
+    assert!(
+        crate_dir.join("Cargo.lock").is_file(),
+        "raw-response scratch consumer must carry the generated lockfile"
+    );
+    run_raw_response_scratch_check(&crate_dir)
 }
 
 #[test]
@@ -2373,5 +2530,21 @@ fn compiled_raw_response_consumer_rejects_body_dispatch_and_accepts_finite_bytes
     assert!(
         violation_log.contains("E0308"),
         "rejection must be a type mismatch at the generated binding:\n{violation_log}"
+    );
+}
+
+#[test]
+fn raw_response_scratch_check_fails_closed_without_lockfile() {
+    let crate_dir =
+        raw_response_consumer_scratch("raw-response-missing-lock", "Vec<u8>", "Vec::new()");
+    fs::remove_file(crate_dir.join("Cargo.lock")).expect("remove generated scratch lockfile");
+    let (ok, log) = run_raw_response_scratch_check(&crate_dir);
+    assert!(
+        !ok,
+        "scratch check without a generated lockfile must fail closed:\n{log}"
+    );
+    assert!(
+        log.contains("lock file") || log.contains("Cargo.lock") || log.contains("offline"),
+        "fail-closed scratch check must report an offline resolution failure:\n{log}"
     );
 }
