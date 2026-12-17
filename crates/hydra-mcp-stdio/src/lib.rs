@@ -2,10 +2,14 @@
 //! newline-delimited JSON-RPC on stdio.
 //!
 //! Speaks just enough of the MCP spec for tool-driven agents: `initialize`,
-//! `notifications/initialized`, `tools/list`, and `tools/call`. Tool
+//! `notifications/initialized`, `ping`, `tools/list`, and `tools/call`. Tool
 //! definitions come from the caller (generated `mcp.json`), and dispatch is
 //! a single async closure — the project's operation implementation stays the
 //! only place business logic lives.
+//!
+//! Invalid JSON on an input line is answered with the JSON-RPC 2.0 parse
+//! error (`-32700`, `id: null`), while notifications (messages without an
+//! `id`) remain unanswered.
 //!
 //! Extracted from iris-mcp's transport layer for reuse across hydra projects.
 
@@ -57,24 +61,44 @@ where
         if n == 0 {
             break;
         }
-        let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
+        let Some(response) = handle_line(&line, &tools_value, &server_info, &dispatch).await else {
             continue;
         };
-        let is_notification = request.get("id").is_none();
-        let Some(response) = handle_request(&request, &tools_value, &server_info, &dispatch).await
-        else {
-            continue; // notification: no response permitted
-        };
-        if is_notification {
-            // JSON-RPC 2.0: never respond to notifications, even on error.
-            continue;
-        }
         let mut framed = serde_json::to_string(&response)?;
         framed.push('\n');
         stdout.write_all(framed.as_bytes()).await?;
         stdout.flush().await?;
     }
     Ok(())
+}
+
+/// Decode and handle one newline-delimited input line.
+///
+/// Blank lines and JSON-RPC notifications (messages without an `id`) produce
+/// no response. A non-empty line that is not valid JSON is answered with the
+/// JSON-RPC 2.0 parse error (`-32700`, `id: null`); protocol-level handling of
+/// valid requests lives in [`handle_request`].
+async fn handle_line<F, Fut>(
+    line: &str,
+    tools: &Value,
+    server_info: &Value,
+    dispatch: &F,
+) -> Option<Value>
+where
+    F: Fn(String, Value) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Value, String>> + Send,
+{
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
+        return Some(error_response(&Value::Null, -32700, "Parse error"));
+    };
+    // JSON-RPC 2.0: notifications never receive a response, even when the
+    // method is unknown or the request is otherwise invalid.
+    request.get("id")?;
+    handle_request(&request, tools, server_info, dispatch).await
 }
 
 /// Handle one JSON-RPC request value, returning `None` when no response
@@ -102,6 +126,7 @@ where
     let result = match method {
         "initialize" => server_info.clone(),
         "notifications/initialized" | "initialized" => return None,
+        "ping" => json!({}),
         "tools/list" => json!({ "tools": tools }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -156,4 +181,144 @@ fn error_response(id: &Value, code: i64, message: &str) -> Value {
         "id": id,
         "error": { "code": code, "message": message },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PROTOCOL_VERSION, handle_line};
+    use serde_json::{Value, json};
+
+    fn tools() -> Value {
+        json!([{
+            "name": "echo",
+            "description": "Echo the arguments back",
+            "inputSchema": { "type": "object" }
+        }])
+    }
+
+    fn server_info() -> Value {
+        json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "fixture", "version": "1.2.3" }
+        })
+    }
+
+    async fn dispatch(name: String, arguments: Value) -> Result<Value, String> {
+        match name.as_str() {
+            "echo" => Ok(arguments),
+            "fail" => Err("dispatch failed: boom".to_string()),
+            _ => Err(format!("unknown tool: {name}")),
+        }
+    }
+
+    async fn respond(line: &str) -> Option<Value> {
+        let tools = tools();
+        let server_info = server_info();
+        handle_line(line, &tools, &server_info, &dispatch).await
+    }
+
+    #[tokio::test]
+    async fn initialize_returns_server_info() {
+        let response = respond(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await
+            .expect("initialize must answer");
+        assert_eq!(response["jsonrpc"], json!("2.0"));
+        assert_eq!(response["id"], json!(1));
+        assert_eq!(
+            response["result"]["protocolVersion"],
+            json!(PROTOCOL_VERSION)
+        );
+        assert_eq!(response["result"]["serverInfo"]["name"], json!("fixture"));
+        assert_eq!(response["result"]["capabilities"]["tools"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn tools_list_returns_manifest() {
+        let response = respond(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .await
+            .expect("tools/list must answer");
+        assert_eq!(response["result"]["tools"][0]["name"], json!("echo"));
+    }
+
+    #[tokio::test]
+    async fn tools_call_success_wraps_dispatch_value() {
+        let response = respond(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}"#,
+        )
+        .await
+        .expect("tools/call must answer");
+        let content = &response["result"]["content"][0];
+        assert_eq!(content["type"], json!("text"));
+        let text = content["text"].as_str().expect("text content");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            json!({ "text": "hi" })
+        );
+        assert!(response["result"].get("isError").is_none());
+    }
+
+    #[tokio::test]
+    async fn tools_call_error_reports_is_error_with_message() {
+        let response = respond(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fail","arguments":{}}}"#,
+        )
+        .await
+        .expect("tools/call must answer");
+        assert_eq!(response["result"]["isError"], json!(true));
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            json!("dispatch failed: boom")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_method_returns_method_not_found() {
+        let response = respond(r#"{"jsonrpc":"2.0","id":5,"method":"surprise"}"#)
+            .await
+            .expect("unknown request method must answer");
+        assert_eq!(response["error"]["code"], json!(-32601));
+        assert_eq!(response["id"], json!(5));
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("surprise")
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_gets_no_response() {
+        assert!(
+            respond(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .await
+                .is_none()
+        );
+        // Unknown notification methods are equally unanswered.
+        assert!(
+            respond(r#"{"jsonrpc":"2.0","method":"surprise"}"#)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_json_returns_parse_error_with_null_id() {
+        let response = respond(r#"{"jsonrpc":"2.0","id":6,"method":"tools/list""#)
+            .await
+            .expect("malformed JSON must answer");
+        assert_eq!(response["jsonrpc"], json!("2.0"));
+        assert_eq!(response["id"], Value::Null);
+        assert_eq!(response["error"]["code"], json!(-32700));
+        assert_eq!(response["error"]["message"], json!("Parse error"));
+    }
+
+    #[tokio::test]
+    async fn ping_returns_empty_result() {
+        let response = respond(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)
+            .await
+            .expect("ping must answer");
+        assert_eq!(response["id"], json!(7));
+        assert_eq!(response["result"], json!({}));
+    }
 }
