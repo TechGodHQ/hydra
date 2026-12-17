@@ -468,12 +468,27 @@ the serde default `super::execute_generated_raw_response`.
 
 ## Releases & versioning
 
-**Status: [v0.3.0](https://github.com/TechGodHQ/hydra/releases/tag/v0.3.0) is
-published.** Its signed annotated tag object is `a663045a704ca500d3f2b0ea471906dd42ae8674`
+**Status: [v0.4.0](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.0) is
+published.** Its signed annotated tag object is `6a71c642df1b07f8d9ba8596c36c8b36413fe269`
 and peels to the exact release target
-`4b518b76ea9f731d75ae3e53f536f669dd493791`; all five workspace manifests are
-aligned with `0.3.0`. The public release is non-draft and non-prerelease.
-Hydra is **not** published to crates.io or npm.
+`add5eb52d5629ad6061b383c3c35caeb65208524`; all six workspace packages are
+aligned with `0.4.0`. The public release is non-draft, non-prerelease and the
+latest release. Hydra is **not** published to crates.io or npm. Per-release
+contents with exact merge commits live in [CHANGELOG.md](CHANGELOG.md); the
+per-repository consumer and `Operation`/`GenerateConfig` literal inventory is in
+[docs/consumer-compatibility.md](docs/consumer-compatibility.md).
+
+### v0.4.0 release contents
+
+The `v0.4.0` release adds the stateless MCP Streamable HTTP runtime
+(`hydra-mcp-http`), finite raw HTTP responses, the SSE consumer example and the
+yanked-dependency remediation. Its exact merged inputs, with full commit SHAs,
+are listed in [CHANGELOG.md](CHANGELOG.md#v040--2026-12-16).
+
+Disclosure: `Cargo.lock` at the release target carries `serde_json` 1.0.151,
+for which RUSTSEC-2026-0649/0650/0659 apply. The upgrade to 1.0.157 landed on
+`main` after the authorized release target as #33 and is **not** part of the
+`v0.4.0` tag.
 
 ### v0.3.0 release contents
 
@@ -507,23 +522,29 @@ downstream package; those actions remain separately owned and authorized.
 
 Migration notes for an authorized consumer repin:
 
-- Rust callers constructing `Operation` with struct literals must add
+- For `v0.4.0`, Rust callers constructing `Operation` with struct literals must
+  add `raw_response: false` and `raw_response_content_type: None`; callers
+  constructing `GenerateConfig` with a struct literal must add
+  `http_raw_response_dispatch_fn` (or use `GenerateConfig::default()`). YAML
+  definitions need no change: the new fields are serde-defaulted.
+- For `v0.3.0`, Rust callers constructing `Operation` with struct literals must add
   `cli_output_flags: vec![]` and `http_error_responses: vec![]`; exhaustive
   matches on `Surface` must handle `Surface::TsClient`.
-- Rust callers constructing `GenerateConfig` with a struct literal must add
-  `ts_client_name` (or use `GenerateConfig::default()`), and callers
+- For `v0.3.0`, callers constructing `GenerateConfig` with a struct literal must
+  add `ts_client_name` (or use `GenerateConfig::default()`), and callers
   constructing or destructuring `GeneratedArtifacts` must handle its
   `ts_client_ts` fourth artifact.
 - Regenerate and commit all four generated artifacts after pinning the exact
   published tag. The TypeScript projection maps `i64`-sized values to
   JavaScript `number` with an IEEE-754 precision boundary, and named results
   remain opaque `Record<string, unknown>` aliases in this release line.
-- The immutable published tag can be used in a consumer git dependency after
-  that consumer's own authorization and regeneration gates are satisfied:
+- The immutable published `v0.4.0` tag can be used in a consumer git dependency
+  after that consumer's own authorization and regeneration gates are satisfied
+  (`v0.3.0` remains an immutable historical pin):
 
   ```toml
-  hydra-core = { git = "https://github.com/TechGodHQ/hydra", tag = "v0.3.0" }
-  hydra-codegen = { git = "https://github.com/TechGodHQ/hydra", tag = "v0.3.0" }
+  hydra-core = { git = "https://github.com/TechGodHQ/hydra", tag = "v0.4.0" }
+  hydra-codegen = { git = "https://github.com/TechGodHQ/hydra", tag = "v0.4.0" }
   ```
 
 - **Historical tags are immutable.** Tags `v0.1.0` … `v0.2.1` were cut from
