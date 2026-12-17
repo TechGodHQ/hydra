@@ -23,6 +23,12 @@ macro_rules! push_fmt {
     };
 }
 
+/// Zero-runtime-dependency framing/lifecycle runtime emitted only when at
+/// least one SSE operation opts into the TypeScript client surface. It
+/// carries no project-specific values; the exact contract is documented in
+/// the generated module and the Hydra README.
+const SSE_TS_RUNTIME: &str = include_str!("sse_runtime.ts");
+
 /// Generation options: the per-project knobs that iris hard-coded.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct GenerateConfig {
@@ -1054,8 +1060,9 @@ fn generate_ts_client(definition: &ApiDefinition, config: &GenerateConfig) -> St
     let operations: Vec<&Operation> = definition
         .operations
         .iter()
-        .filter(|operation| operation.generates_ts_client() && !operation.is_sse())
+        .filter(|operation| operation.generates_ts_client())
         .collect();
+    let has_sse = operations.iter().any(|operation| operation.is_sse());
     let mut out = generated_header("TypeScript fetch client generated from the API definition");
     out.push_str("/*\n");
     out.push_str(" * Runtime dependencies: none. This module uses the platform fetch API.\n");
@@ -1070,13 +1077,10 @@ fn generate_ts_client(definition: &ApiDefinition, config: &GenerateConfig) -> St
     out.push_str("  | JsonValue[]\n");
     out.push_str("  | { [key: string]: JsonValue };\n\n");
 
-    let named_types = ts_named_output_types(&operations, &config.ts_client_name);
-    for name in named_types {
-        push_fmt!(
-            out,
-            "/** Opaque domain model `{name}`; refine this alias in the consumer. */\nexport type {name} = Record<string, unknown>;\n\n"
-        );
-    }
+    push_ts_named_output_types(
+        &mut out,
+        ts_named_output_types(&operations, &config.ts_client_name),
+    );
 
     out.push_str("/** Construction options for the generated client. */\n");
     out.push_str("export interface ClientOptions {\n");
@@ -1099,6 +1103,10 @@ fn generate_ts_client(definition: &ApiDefinition, config: &GenerateConfig) -> St
     out.push_str("  }\n");
     out.push_str("}\n\n");
 
+    if has_sse {
+        push_ts_sse_runtime(&mut out);
+    }
+
     for operation in &operations {
         push_ts_operation_types(&mut out, operation);
     }
@@ -1120,7 +1128,6 @@ fn generate_ts_client(definition: &ApiDefinition, config: &GenerateConfig) -> St
     for operation in &operations {
         push_ts_operation_method(&mut out, operation);
     }
-
     out.push_str("  private makeUrl(path: string): URL {\n");
     out.push_str("    return new URL(`${this.baseUrl}${path}`);\n");
     out.push_str("  }\n\n");
@@ -1148,8 +1155,37 @@ fn generate_ts_client(definition: &ApiDefinition, config: &GenerateConfig) -> St
     out.push_str("    }\n");
     out.push_str("    return body as T;\n");
     out.push_str("  }\n");
+
+    if has_sse {
+        push_ts_open_sse(&mut out);
+    }
+
     out.push_str("}\n");
     out
+}
+
+/// Emit the shared streaming runtime after the generated `ApiError` class.
+fn push_ts_sse_runtime(out: &mut String) {
+    out.push_str(SSE_TS_RUNTIME);
+    out.push('\n');
+}
+
+/// Emit the private fetch bridge used by every generated SSE method.
+fn push_ts_open_sse(out: &mut String) {
+    out.push_str("\n  private openSse(\n");
+    out.push_str("    url: URL,\n");
+    out.push_str("    init: RequestInit,\n");
+    out.push_str("    signal?: AbortSignal,\n");
+    out.push_str("  ): AsyncIterable<SseFrame> {\n");
+    out.push_str("    const headers = new Headers(init.headers);\n");
+    out.push_str("    if (this.token !== undefined) {\n");
+    out.push_str("      headers.set(\"authorization\", `Bearer ${this.token}`);\n");
+    out.push_str("    }\n");
+    out.push_str("    return new SseStream(\n");
+    out.push_str("      (controllerSignal) => this.fetchImpl(url, { ...init, headers, signal: controllerSignal }),\n");
+    out.push_str("      signal,\n");
+    out.push_str("    );\n");
+    out.push_str("  }\n");
 }
 
 /// Emit the TypeScript input/result aliases for one operation.
@@ -1167,6 +1203,9 @@ fn push_ts_operation_types(out: &mut String, operation: &Operation) {
         );
     }
     out.push_str("}\n\n");
+    if operation.is_sse() {
+        return;
+    }
     push_fmt!(
         out,
         "/** Result type declared as `{}`. */\nexport type {prefix}Result = {};\n\n",
@@ -1177,6 +1216,10 @@ fn push_ts_operation_types(out: &mut String, operation: &Operation) {
 
 /// Emit one client method, preserving each parameter's declared wire location.
 fn push_ts_operation_method(out: &mut String, operation: &Operation) {
+    if operation.is_sse() {
+        push_ts_sse_operation_method(out, operation);
+        return;
+    }
     let prefix = pascal_case(&operation.name);
     let method_name = camel_case(&operation.name);
     let has_parameters = !operation.parameters.is_empty();
@@ -1235,6 +1278,57 @@ fn push_ts_operation_method(out: &mut String, operation: &Operation) {
         out.push_str("      }),\n");
     }
     out.push_str("    });\n");
+    out.push_str("  }\n\n");
+}
+
+/// Emit one SSE client method. The declared parameter locations map to the
+/// same explicit path/query handling as unary operations; the response is an
+/// async iterable of uninterpreted framing records rather than a JSON body.
+fn push_ts_sse_operation_method(out: &mut String, operation: &Operation) {
+    let prefix = pascal_case(&operation.name);
+    let method_name = camel_case(&operation.name);
+    let has_parameters = !operation.parameters.is_empty();
+    let all_optional = operation
+        .parameters
+        .iter()
+        .all(|parameter| !parameter.required);
+    let params_signature = if !has_parameters {
+        String::new()
+    } else if all_optional {
+        format!("params: {prefix}Params = {{}}")
+    } else {
+        format!("params: {prefix}Params")
+    };
+    let separator = if params_signature.is_empty() {
+        ""
+    } else {
+        ", "
+    };
+    push_fmt!(
+        out,
+        "  /** {} */\n  {method_name}({params_signature}{separator}options: {{ signal?: AbortSignal }} = {{}}): AsyncIterable<SseFrame> {{\n",
+        operation.description
+    );
+    let path_expression = ts_path_expression(operation);
+    push_fmt!(out, "    const url = this.makeUrl({path_expression});\n");
+    for parameter in operation
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.location == ParameterLocation::Query)
+    {
+        push_fmt!(
+            out,
+            "    if (params.{} !== undefined) {{\n      url.searchParams.set({}, String(params.{}));\n    }}\n",
+            parameter.name,
+            ts_string_literal(&parameter.name),
+            parameter.name
+        );
+    }
+    out.push_str("    return this.openSse(\n");
+    out.push_str("      url,\n");
+    out.push_str("      { method: \"GET\", headers: { accept: \"text/event-stream\" } },\n");
+    out.push_str("      options.signal,\n");
+    out.push_str("    );\n");
     out.push_str("  }\n\n");
 }
 
@@ -1500,9 +1594,21 @@ fn ts_output_type(output_type: &str) -> String {
     }
 }
 
+fn push_ts_named_output_types(out: &mut String, names: Vec<String>) {
+    for name in names {
+        push_fmt!(
+            out,
+            "/** Opaque domain model `{name}`; refine this alias in the consumer. */\nexport type {name} = Record<string, unknown>;\n\n"
+        );
+    }
+}
+
 fn ts_named_output_types(operations: &[&Operation], reserved_name: &str) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for operation in operations {
+        if operation.is_sse() {
+            continue;
+        }
         collect_named_output_types(operation.output_type.trim(), &mut names);
     }
     names
@@ -1522,27 +1628,55 @@ fn validate_ts_client_generation(
     let operations: Vec<&Operation> = definition
         .operations
         .iter()
-        .filter(|operation| operation.generates_ts_client() && !operation.is_sse())
+        .filter(|operation| operation.generates_ts_client())
         .collect();
+    let has_sse = operations.iter().any(|operation| operation.is_sse());
     let mut generated = std::collections::BTreeSet::from([
         config.ts_client_name.clone(),
         "ClientOptions".to_owned(),
         "ApiError".to_owned(),
         "JsonValue".to_owned(),
     ]);
+    if has_sse {
+        anyhow::ensure!(
+            !matches!(config.ts_client_name.as_str(), "SseFrame" | "SseStream"),
+            "ts_client_name collides with a generated TypeScript type: {}",
+            config.ts_client_name
+        );
+        generated.insert("SseFrame".to_owned());
+        generated.insert("SseStream".to_owned());
+    }
     for operation in &operations {
         let method = camel_case(&operation.name);
-        anyhow::ensure!(
-            !matches!(
+        let reserved = if has_sse {
+            matches!(
+                method.as_str(),
+                "constructor"
+                    | "baseUrl"
+                    | "token"
+                    | "fetchImpl"
+                    | "makeUrl"
+                    | "request"
+                    | "openSse"
+            )
+        } else {
+            matches!(
                 method.as_str(),
                 "constructor" | "baseUrl" | "token" | "fetchImpl" | "makeUrl" | "request"
-            ),
+            )
+        };
+        anyhow::ensure!(
+            !reserved,
             "operation {} generates a reserved TypeScript client member {}",
             operation.name,
             method
         );
         let prefix = pascal_case(&operation.name);
-        for suffix in ["Params", "Result"] {
+        let mut suffixes = vec!["Params"];
+        if !operation.is_sse() {
+            suffixes.push("Result");
+        }
+        for suffix in suffixes {
             let name = format!("{prefix}{suffix}");
             anyhow::ensure!(
                 generated.insert(name.clone()),
@@ -1555,6 +1689,9 @@ fn validate_ts_client_generation(
 
     let mut model_names = std::collections::BTreeSet::new();
     for operation in &operations {
+        if operation.is_sse() {
+            continue;
+        }
         collect_named_output_types(operation.output_type.trim(), &mut model_names);
     }
     for name in model_names {

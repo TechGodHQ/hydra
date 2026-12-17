@@ -232,8 +232,48 @@ the status and parsed response body. The current output model only carries
 named output type strings, not domain schemas, so named result models are
 generated as opaque `Record<string, unknown>` aliases for the consumer to
 refine. Unary operations with `surfaces: null` include the TypeScript client;
-an explicit allowlist can select `[ts_client]` or exclude it. SSE operations
-must not list `ts_client` until a streaming TypeScript contract is defined.
+an explicit allowlist can select `[ts_client]` or exclude it.
+
+An SSE operation opts into the TypeScript client only through an explicit
+allowlist; with no allowlist, SSE stays on HTTP/CLI and out of the client:
+
+```yaml
+- name: subscribe_events
+  description: Subscribe to a realtime event stream.
+  method: GET
+  path: /v1/events
+  read: true
+  delivery: sse
+  surfaces: [http, ts_client]
+```
+
+The generated method returns `AsyncIterable<SseFrame>`, where
+`SseFrame = { event: string; data: string; id?: string }` carries only
+uninterpreted framing records — Hydra never infers event schemas from the
+declared output type. An absent or empty event field becomes `"message"`;
+data values are joined with one newline; `id` is present only when the frame
+declared a valid (NUL-free) id. The method accepts an optional
+`{ signal?: AbortSignal }` and supports `for await` / iterator `return()` for
+prompt cancellation.
+
+Framing is deliberately minimal and deterministic: incremental fatal UTF-8
+decoding (one initial BOM ignored), LF/CRLF/bare-CR line delimiters with a
+one-byte CR lookahead, `field: value` splitting at the first colon with at
+most one leading space removed, comments and unknown fields ignored, and
+frame-local event/data/id reset at every blank line. Each wire frame is
+bounded at 1,048,576 incoming bytes including its terminating delimiter;
+overflow raises `RangeError`, cancels the stream, and emits no record from
+the offending frame. A successful response must carry a case-insensitive
+`text/event-stream` MIME essence (parameters allowed) and a body; non-2xx
+responses use the normal `ApiError` path before parsing. Natural EOF
+finalizes decoding, resolves a pending CR, and never synthesizes a delimiter
+or reconnects.
+
+Limitations: this is not browser `EventSource` compatibility. There is no
+reconnect, retry, replay, `Last-Event-ID` cursor, typed JSON/domain
+inference, query-string token, new auth policy, or SSE inclusion in MCP or
+`raw_request`; the contract is async-iterable based and requires a fetch
+implementation with `ReadableStream` (Node 22+ or browsers).
 
 Run the checked-in Iris consumer fixture with:
 
@@ -243,6 +283,7 @@ npm install
 npm run generate
 npm run check:generated
 npm run typecheck
+npm run test:sse
 ```
 
 ### CLI-only boolean presentation flags

@@ -201,7 +201,9 @@ impl Operation {
 
     /// Whether the TypeScript client surface is generated for this operation.
     /// Unary operations with no explicit allowlist opt in by default; SSE
-    /// operations stay out until a streaming TypeScript contract exists.
+    /// operations stay out unless their explicit allowlist names the
+    /// TypeScript client surface. An opted-in SSE operation projects to an
+    /// async iterable of uninterpreted framing records, never a JSON body.
     #[must_use]
     pub fn generates_ts_client(&self) -> bool {
         self.surfaces.as_ref().map_or_else(
