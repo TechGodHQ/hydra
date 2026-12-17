@@ -1638,6 +1638,11 @@ fn validate_ts_client_generation(
         "JsonValue".to_owned(),
     ]);
     if has_sse {
+        anyhow::ensure!(
+            !matches!(config.ts_client_name.as_str(), "SseFrame" | "SseStream"),
+            "ts_client_name collides with a generated TypeScript type: {}",
+            config.ts_client_name
+        );
         generated.insert("SseFrame".to_owned());
         generated.insert("SseStream".to_owned());
     }

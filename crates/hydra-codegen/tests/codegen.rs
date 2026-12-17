@@ -18,7 +18,9 @@ use axum::{
     routing::get,
 };
 use clap::Parser;
-use hydra_codegen::{GenerateConfig, generate_all, verify_generated, write_generated};
+use hydra_codegen::{
+    GenerateConfig, generate_all, validate_generation, verify_generated, write_generated,
+};
 use hydra_core::{ApiDefinition, Delivery, HttpMethod, Operation, Parameter, ParameterLocation};
 use pretty_assertions::assert_eq;
 use tokio::{
@@ -738,6 +740,48 @@ fn sse_typescript_names_are_collision_checked() {
             .to_string()
             .contains("collides with a generated TypeScript identifier")
     );
+}
+
+#[test]
+fn sse_client_name_cannot_shadow_streaming_runtime_types() {
+    let mut stream = sample_definition().operations[0].clone();
+    stream.name = "subscribe_events".into();
+    stream.delivery = Delivery::Sse;
+    stream.method = HttpMethod::Get;
+    stream.read = true;
+    stream.path = "/events".into();
+    stream.parameters = vec![];
+    stream.surfaces = Some(vec![
+        hydra_core::Surface::Http,
+        hydra_core::Surface::TsClient,
+    ]);
+    let definition = ApiDefinition {
+        operations: vec![stream],
+    };
+
+    for name in ["SseFrame", "SseStream"] {
+        let config = GenerateConfig {
+            ts_client_name: name.into(),
+            ..GenerateConfig::default()
+        };
+        let error = validate_generation(&definition, &config)
+            .expect_err("ts_client_name must not shadow the SSE streaming runtime types");
+        assert!(
+            error
+                .to_string()
+                .contains("collides with a generated TypeScript type"),
+            "unexpected error for {name}: {error}"
+        );
+    }
+
+    // Without an SSE operation in the TypeScript surface the streaming runtime
+    // names are never emitted, so the same client class name stays valid.
+    let unary = sample_definition();
+    let config = GenerateConfig {
+        ts_client_name: "SseFrame".into(),
+        ..GenerateConfig::default()
+    };
+    assert!(validate_generation(&unary, &config).is_ok());
 }
 
 #[test]
