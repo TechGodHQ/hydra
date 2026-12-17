@@ -43,12 +43,13 @@ jobs:
           cd examples/notes && cargo run -p hydra-codegen --bin hydra-codegen -- check
           cd ../security-scan && cargo run -p hydra-codegen --bin hydra-codegen -- check
 
-      - name: Typecheck TypeScript client example
+      - name: Typecheck and test TypeScript client example
         run: |
           npm ci --prefix examples/ts-client
           npm run check:generated --prefix examples/ts-client
           npm run typecheck --prefix examples/ts-client
           npm run test:nested-schema --prefix examples/ts-client
+          npm run test:sse --prefix examples/ts-client
 
   audit:
     name: Dependency Audit

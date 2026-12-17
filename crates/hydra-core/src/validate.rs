@@ -56,7 +56,6 @@ pub fn validate_definition(definition: &ApiDefinition) -> Result<()> {
         validate_operation_raw_response(operation)?;
         validate_operation_cli_overrides(operation)?;
         validate_operation_http_error_responses(operation)?;
-        validate_operation_ts_client(operation)?;
     }
 
     validate_http_error_module_names(definition)?;
@@ -621,6 +620,15 @@ fn validate_operation_surfaces(operation: &Operation) -> Result<()> {
              SSE operations are excluded from MCP generation",
             operation.name
         );
+        anyhow::ensure!(
+            operation
+                .parameters
+                .iter()
+                .all(|parameter| parameter.location != ParameterLocation::Body),
+            "operation {} uses delivery: sse with a body parameter; \
+             SSE requests are GET without a request body",
+            operation.name
+        );
     }
     if let Some(cli_command) = &operation.cli_command {
         anyhow::ensure!(
@@ -637,45 +645,51 @@ fn validate_operation_surfaces(operation: &Operation) -> Result<()> {
     Ok(())
 }
 
-/// Validate the TypeScript projection's deliberately narrow v1 boundary.
-///
-/// The generated client is a unary JSON/fetch client. SSE operations retain
-/// their explicit HTTP/CLI projection and must wait for a separately defined
-/// streaming TypeScript contract; an explicit `ts_client` allowlist is rejected
-/// rather than silently projecting a stream as JSON.
-fn validate_operation_ts_client(operation: &Operation) -> Result<()> {
-    anyhow::ensure!(
-        !(operation.generates_ts_client() && operation.is_sse()),
-        "operation {} uses delivery: sse but generates the TypeScript client surface; streaming TypeScript output is not defined yet",
-        operation.name
-    );
-    Ok(())
-}
-
 /// Reject collisions in the TypeScript identifiers emitted for operations.
 ///
 /// Snake-case identifiers such as `foo_bar` and `foo__bar` are distinct in the
 /// source model but collapse to the same TypeScript method/type spelling.
-/// Reserve the client's private helper names too, so a generated operation
-/// cannot make the emitted class uncompilable.
+/// Reserve the client's private helper names too, and the streaming runtime's
+/// exported names when an SSE operation opts into the client surface, so a
+/// generated operation cannot make the emitted class uncompilable.
 fn validate_ts_client_names(definition: &ApiDefinition) -> Result<()> {
+    let ts_operations: Vec<&Operation> = definition
+        .operations
+        .iter()
+        .filter(|operation| operation.generates_ts_client())
+        .collect();
+    let has_sse = ts_operations.iter().any(|operation| operation.is_sse());
     let mut methods = std::collections::BTreeSet::new();
     let mut types = std::collections::BTreeSet::from([
         "ClientOptions".to_owned(),
         "ApiError".to_owned(),
         "JsonValue".to_owned(),
     ]);
-    for operation in definition
-        .operations
-        .iter()
-        .filter(|operation| operation.generates_ts_client() && !operation.is_sse())
-    {
+    if has_sse {
+        types.insert("SseFrame".to_owned());
+        types.insert("SseStream".to_owned());
+    }
+    for operation in &ts_operations {
         let method = typescript_camel_case(&operation.name);
-        anyhow::ensure!(
-            !matches!(
+        let reserved = if has_sse {
+            matches!(
+                method.as_str(),
+                "constructor"
+                    | "baseUrl"
+                    | "token"
+                    | "fetchImpl"
+                    | "makeUrl"
+                    | "request"
+                    | "openSse"
+            )
+        } else {
+            matches!(
                 method.as_str(),
                 "constructor" | "baseUrl" | "token" | "fetchImpl" | "makeUrl" | "request"
-            ),
+            )
+        };
+        anyhow::ensure!(
+            !reserved,
             "operation {} generates reserved TypeScript client method {}",
             operation.name,
             method
@@ -686,7 +700,11 @@ fn validate_ts_client_names(definition: &ApiDefinition) -> Result<()> {
         );
 
         let prefix = typescript_pascal_case(&operation.name);
-        for suffix in ["Params", "Result"] {
+        let mut suffixes = vec!["Params"];
+        if !operation.is_sse() {
+            suffixes.push("Result");
+        }
+        for suffix in suffixes {
             let name = format!("{prefix}{suffix}");
             anyhow::ensure!(
                 types.insert(name.clone()),
@@ -696,11 +714,7 @@ fn validate_ts_client_names(definition: &ApiDefinition) -> Result<()> {
     }
 
     let mut output_types = std::collections::BTreeSet::new();
-    for operation in definition
-        .operations
-        .iter()
-        .filter(|operation| operation.generates_ts_client() && !operation.is_sse())
-    {
+    for operation in ts_operations.iter().filter(|operation| !operation.is_sse()) {
         collect_typescript_output_names(operation.output_type.trim(), &mut output_types);
     }
     for name in output_types {

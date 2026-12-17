@@ -595,16 +595,149 @@ fn typescript_generation_rejects_config_and_output_name_collisions() {
 }
 
 #[test]
-fn rejects_sse_operations_on_typescript_surface_until_stream_contract_exists() {
-    let mut definition = sample_definition();
-    definition.operations[0].delivery = Delivery::Sse;
-    definition.operations[0].surfaces = Some(vec![
+fn sse_operations_opt_into_typescript_streaming_surface() {
+    let mut operation = sample_definition().operations[0].clone();
+    operation.name = "subscribe_events".into();
+    operation.description = "Stream events.".into();
+    operation.delivery = Delivery::Sse;
+    operation.method = HttpMethod::Get;
+    operation.read = true;
+    operation.path = "/events".into();
+    operation.output_type = "Event".into();
+    operation.parameters = vec![];
+    operation.surfaces = Some(vec![
         hydra_core::Surface::Http,
         hydra_core::Surface::TsClient,
     ]);
-    let error = hydra_core::validate::validate_definition(&definition)
-        .expect_err("SSE TypeScript projection must be explicitly unsupported");
-    assert!(error.to_string().contains("streaming TypeScript output"));
+
+    let definition = ApiDefinition {
+        operations: vec![operation.clone()],
+    };
+    assert!(hydra_core::validate::validate_definition(&definition).is_ok());
+    let artifacts = generate_all(&definition, &GenerateConfig::default());
+    assert!(artifacts.ts_client_ts.contains("export interface SseFrame"));
+    assert!(artifacts.ts_client_ts.contains(
+        "subscribeEvents(options: { signal?: AbortSignal } = {}): AsyncIterable<SseFrame>"
+    ));
+    assert!(artifacts.ts_client_ts.contains("new SseStream("));
+    assert!(!artifacts.ts_client_ts.contains("Event ="));
+    assert!(!artifacts.mcp_json.contains("subscribe_events"));
+
+    let mut excluded = operation.clone();
+    excluded.surfaces = Some(vec![hydra_core::Surface::Http]);
+    let excluded_definition = ApiDefinition {
+        operations: vec![excluded],
+    };
+    assert!(hydra_core::validate::validate_definition(&excluded_definition).is_ok());
+    let excluded_artifacts = generate_all(&excluded_definition, &GenerateConfig::default());
+    assert!(!excluded_artifacts.ts_client_ts.contains("SseFrame"));
+    assert!(!excluded_artifacts.ts_client_ts.contains("subscribeEvents"));
+
+    let mut mcp = operation.clone();
+    mcp.surfaces = Some(vec![
+        hydra_core::Surface::Http,
+        hydra_core::Surface::Mcp,
+        hydra_core::Surface::TsClient,
+    ]);
+    let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        operations: vec![mcp],
+    })
+    .expect_err("SSE must remain excluded from MCP even with a TypeScript client");
+    assert!(error.to_string().contains("excluded from MCP"));
+
+    let mut body = operation;
+    body.parameters = vec![hydra_core::Parameter {
+        name: "payload".into(),
+        description: "Request body.".into(),
+        location: hydra_core::ParameterLocation::Body,
+        ty: hydra_core::ParameterType::String,
+        required: false,
+        schema: None,
+        cli: None,
+    }];
+    let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        operations: vec![body],
+    })
+    .expect_err("SSE with a request body must be rejected");
+    assert!(error.to_string().contains("without a request body"));
+}
+
+#[test]
+fn sse_operations_without_ts_client_opt_in_leave_unary_output_unchanged() {
+    let unary = sample_definition();
+    let baseline = generate_all(&unary, &GenerateConfig::default());
+
+    let mut stream = unary.operations[0].clone();
+    stream.name = "subscribe_events".into();
+    stream.description = "Stream events.".into();
+    stream.delivery = Delivery::Sse;
+    stream.method = HttpMethod::Get;
+    stream.read = true;
+    stream.path = "/events".into();
+    stream.parameters = vec![];
+    stream.surfaces = Some(vec![hydra_core::Surface::Http, hydra_core::Surface::Cli]);
+
+    let mut excluded = unary;
+    excluded.operations.push(stream);
+    let with_excluded_sse = generate_all(&excluded, &GenerateConfig::default());
+    assert_eq!(baseline.ts_client_ts, with_excluded_sse.ts_client_ts);
+
+    excluded.operations[1].surfaces = None;
+    let with_default_sse = generate_all(&excluded, &GenerateConfig::default());
+    assert_eq!(baseline.ts_client_ts, with_default_sse.ts_client_ts);
+}
+
+#[test]
+fn sse_typescript_names_are_collision_checked() {
+    let mut stream = sample_definition().operations[0].clone();
+    stream.name = "subscribe_events".into();
+    stream.delivery = Delivery::Sse;
+    stream.method = HttpMethod::Get;
+    stream.read = true;
+    stream.path = "/events".into();
+    stream.parameters = vec![];
+    stream.surfaces = Some(vec![
+        hydra_core::Surface::Http,
+        hydra_core::Surface::TsClient,
+    ]);
+
+    let mut colliding = stream.clone();
+    colliding.name = "subscribe__events".into();
+    let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        operations: vec![stream.clone(), colliding],
+    })
+    .expect_err("colliding SSE methods must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("colliding TypeScript client methods")
+    );
+
+    let mut reserved = stream.clone();
+    reserved.name = "open_sse".into();
+    let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        operations: vec![reserved],
+    })
+    .expect_err("SSE helper member names must be reserved");
+    assert!(
+        error
+            .to_string()
+            .contains("reserved TypeScript client method")
+    );
+
+    let mut output_collision = stream;
+    output_collision.name = "stream_events".into();
+    let mut unary = sample_definition().operations[0].clone();
+    unary.output_type = "SseFrame".into();
+    let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        operations: vec![output_collision, unary],
+    })
+    .expect_err("an output model must not shadow the streaming record type");
+    assert!(
+        error
+            .to_string()
+            .contains("collides with a generated TypeScript identifier")
+    );
 }
 
 #[test]

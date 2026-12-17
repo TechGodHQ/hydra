@@ -13,6 +13,7 @@ npm install
 npm run generate
 npm run check:generated
 npm run typecheck
+npm run test:sse
 ```
 
 The generated module is `generated/ts-client/index.ts`. It has no runtime
@@ -23,7 +24,13 @@ pagination; path parameters are URL-encoded, body parameters are JSON encoded,
 and non-2xx responses throw the generated `ApiError` with status and parsed
 body.
 
-The fixture intentionally includes Iris's SSE operation, but its explicit
-`surfaces: [http, cli]` allowlist keeps it out of this unary client. Streaming
-TypeScript support needs its own contract rather than silently pretending an
-SSE response is JSON.
+The fixture's SSE operation opts into the generated streaming surface with an
+explicit `ts_client` allowlist. `subscribeEvents` returns
+`AsyncIterable<SseFrame>` (`{ event, data, id? }`) and accepts an optional
+`{ signal?: AbortSignal }`; the records are uninterpreted framing data, not
+typed domain events. The generated parser implements the bounded framing and
+lifecycle contract documented in the repository README (fatal UTF-8, LF/CRLF/
+bare-CR delimiters with CR lookahead, frame-local event/data/id, a 1,048,576
+byte per-frame limit, `text/event-stream` MIME validation, and prompt
+abort/return cancellation). It is not browser `EventSource` and does not
+reconnect, retry, replay, use `Last-Event-ID`, or infer event schemas.

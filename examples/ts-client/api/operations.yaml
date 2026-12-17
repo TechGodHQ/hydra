@@ -188,7 +188,7 @@ operations:
     read: true
     output_type: SSE stream
     delivery: sse
-    surfaces: [http, cli]
+    surfaces: [http, cli, ts_client]
     cli_command: watch
     parameters:
       - name: provider
