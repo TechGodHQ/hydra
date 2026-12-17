@@ -27,13 +27,13 @@ jobs:
           cache-dependency-path: examples/ts-client/package-lock.json
 
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --locked --all-targets
 
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -49,6 +49,22 @@ jobs:
           npm run check:generated --prefix examples/ts-client
           npm run typecheck --prefix examples/ts-client
           npm run test:nested-schema --prefix examples/ts-client
+
+  audit:
+    name: Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit
+
+      - name: Run audit
+        run: cargo audit --deny yanked
 
   creed:
     name: Creed context drift
