@@ -12,6 +12,6 @@
     "acceptance": "npm run build && node scripts/acceptance.mjs"
   },
   "devDependencies": {
-    "typescript": "5.9.2"
+    "typescript": "7.1.2"
   }
 }
