@@ -1,0 +1,301 @@
+{
+  "operations": [
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Append an annotation to a note, optionally carrying attachments.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "annotate_note",
+      "output_type": "Value",
+      "parameters": [
+        {
+          "description": "Attachments to attach; each is inline bytes or a stored reference.",
+          "location": "body",
+          "name": "attachments",
+          "required": false,
+          "schema": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "data_base64": {
+                      "type": "string"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "mime_type",
+                    "data_base64"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "stored_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "stored_id"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "type": "json"
+        },
+        {
+          "description": "Annotation text.",
+          "location": "body",
+          "name": "body",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Note ID to annotate.",
+          "location": "path",
+          "name": "note_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/notes/{note_id}/annotate",
+      "read": false,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Internal compaction job; exposed on CLI only for operators.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "compact_notes",
+      "output_type": "()",
+      "parameters": [],
+      "path": "/internal/compact",
+      "read": false,
+      "surfaces": [
+        "cli"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Create a note with a title and body.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "create_note",
+      "output_type": "Note",
+      "parameters": [
+        {
+          "description": "Note body text.",
+          "location": "body",
+          "name": "body",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Note title.",
+          "location": "body",
+          "name": "title",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/notes",
+      "read": false,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Delete a note by ID.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "delete_note",
+      "output_type": "()",
+      "parameters": [
+        {
+          "description": "Note ID to delete.",
+          "location": "path",
+          "name": "note_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/notes/{note_id}/delete",
+      "read": false,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Echo the exact raw request bytes and headers; webhook-style ingress reference.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "echo_raw",
+      "output_type": "Value",
+      "parameters": [],
+      "path": "/hooks/echo",
+      "read": false,
+      "surfaces": [
+        "http"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Get a single note by ID.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "get_note",
+      "output_type": "Note",
+      "parameters": [
+        {
+          "description": "Note ID to fetch.",
+          "location": "path",
+          "name": "note_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/notes/{note_id}",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Accept a source-agnostic, replayable batch of JSON events through every generated surface.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "ingest_batch",
+      "output_type": "IngestReceipt",
+      "parameters": [
+        {
+          "description": "Content hash for replay-conflict detection, computed by the consumer.",
+          "location": "body",
+          "name": "batch_hash",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Ordered source events in the batch.",
+          "location": "body",
+          "name": "events",
+          "required": true,
+          "schema": {
+            "items": {
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "json"
+        },
+        {
+          "description": "Stable source replay key used by the consumer for idempotency.",
+          "location": "body",
+          "name": "replay_key",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/ingest/batches",
+      "read": false,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List notes, newest first.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_notes",
+      "output_type": "Vec<Note>",
+      "parameters": [
+        {
+          "description": "Maximum number of notes to return.",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        }
+      ],
+      "path": "/notes",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Return total note count and character volume.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "note_stats",
+      "output_type": "Stats",
+      "parameters": [],
+      "path": "/stats",
+      "read": true,
+      "surfaces": [
+        "http",
+        "mcp"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "sse",
+      "description": "Stream deterministic synthetic note events.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "subscribe_events",
+      "output_type": "Event",
+      "parameters": [],
+      "path": "/events/stream",
+      "read": true,
+      "surfaces": [
+        "http"
+      ]
+    }
+  ]
+}

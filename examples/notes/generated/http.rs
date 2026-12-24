@@ -9,6 +9,20 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use serde_json::Value;
 
+/// The generated contract document, committed beside this module as
+/// `generated/contract.json` and served at the configured path.
+pub const GENERATED_CONTRACT_JSON: &str = include_str!("contract.json");
+
+/// Read-only contract route: serves the generated contract document
+/// without state, provider, config or repository access.
+async fn describe_contract() -> Response {
+    Response::builder()
+        .status(200)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(GENERATED_CONTRACT_JSON))
+        .expect("generated contract response uses a static valid Content-Type")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeneratedRoute {
     pub name: &'static str,
@@ -59,6 +73,7 @@ pub fn generated_router() -> Router<crate::AppState> {
         .route("/hooks/echo", post(echo_raw))
         .route("/notes/{note_id}/annotate", post(annotate_note))
         .route("/ingest/batches", post(ingest_batch))
+        .route("/contract", get(describe_contract))
 }
 
 /// Streaming (SSE) operations declared in the API definition. The

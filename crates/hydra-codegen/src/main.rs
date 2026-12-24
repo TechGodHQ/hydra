@@ -19,7 +19,14 @@ fn main() -> Result<()> {
                 .context("validate generated TypeScript identifiers")?;
             let artifacts = generate_all(&definition, &config);
             write_generated(DEFAULT_GENERATED_DIR, &artifacts)?;
-            println!("wrote {DEFAULT_GENERATED_DIR}/cli.rs, http.rs, mcp.json, ts-client/index.ts");
+            println!(
+                "wrote {DEFAULT_GENERATED_DIR}/cli.rs, http.rs, mcp.json, ts-client/index.ts{}",
+                if artifacts.contract_json.is_some() {
+                    ", contract.json"
+                } else {
+                    ""
+                }
+            );
         }
         "check" => {
             verify_generated(DEFAULT_DEFINITION_PATH, DEFAULT_GENERATED_DIR, &config)

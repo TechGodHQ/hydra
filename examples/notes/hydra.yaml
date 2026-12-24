@@ -7,3 +7,8 @@ http_state_type: "crate::AppState"
 http_raw_dispatch_fn: "crate::execute_operation_raw_http"
 sse_binding_prefix: "super::"
 ts_client_name: "NotesClient"
+# Generated `describe` contract surface (HYDRA-41). Both surfaces are opt-in:
+# when neither is set, the four artifacts stay byte-identical.
+describe:
+  cli: true
+  http_path: "/contract"
