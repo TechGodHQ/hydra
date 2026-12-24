@@ -201,8 +201,7 @@ fn tool_argument_restriction(tools: &Value, name: &str) -> Option<BTreeSet<Strin
         schema
             .get("properties")
             .and_then(Value::as_object)
-            .map(|properties| properties.keys().cloned().collect())
-            .unwrap_or_default(),
+            .map_or_default(|properties| properties.keys().cloned().collect()),
     )
 }
 
