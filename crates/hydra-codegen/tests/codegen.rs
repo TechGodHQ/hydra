@@ -947,12 +947,11 @@ fn raw_request_operation_with_path_parameter_extracts_typed_path() {
             .http_rs
             .contains(".route(\"/hooks/{source}/ingest\", post(ingest_hook))")
     );
-    // Path extractor present in the raw handler, body extraction absent
-    assert!(
-        artifacts
-            .http_rs
-            .contains("Path(path): Path<BTreeMap<String, String>>,\n    headers: HeaderMap,")
-    );
+    // Path extractor present in the raw handler, body extraction absent;
+    // the declared-input check still requires the query map (HYDRA-42).
+    assert!(artifacts.http_rs.contains(
+        "Path(path): Path<BTreeMap<String, String>>,\n    Query(query): Query<BTreeMap<String, String>>,\n    headers: HeaderMap,"
+    ));
     assert!(!artifacts.http_rs.contains("Json(body)"));
 }
 

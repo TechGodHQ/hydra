@@ -15,7 +15,11 @@ fn manifest(tool_name: &str) -> Value {
     json!([{
         "name": tool_name,
         "description": "fixture tool",
-        "inputSchema": {"type": "object", "additionalProperties": false}
+        "inputSchema": {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "additionalProperties": false
+        }
     }])
 }
 
@@ -1392,4 +1396,85 @@ async fn realistic_options_preflight_and_delete_remain_unsupported_without_heade
         assert_ne!(name, "mcp-session-id");
         assert!(!name.starts_with("access-control-"));
     }
+}
+
+/// HYDRA-42: a closed `inputSchema` rejects undeclared arguments before the
+/// consumer dispatch runs; an open schema is left untouched.
+#[tokio::test]
+async fn undeclared_arguments_are_rejected_before_dispatch_for_closed_schemas() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dispatch_calls = Arc::clone(&calls);
+    let app = router(
+        config(json!([
+            {
+                "name": "strict",
+                "description": "fixture tool",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer"}},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "open",
+                "description": "fixture tool",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"limit": {"type": "integer"}},
+                    "additionalProperties": true
+                }
+            }
+        ])),
+        move |_name, arguments| {
+            let calls = Arc::clone(&dispatch_calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(arguments)
+            }
+        },
+    )
+    .unwrap();
+
+    let accepted = app
+        .clone()
+        .oneshot(call_request("strict", Some(json!({"limit": 1}))))
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(accepted).await["result"]["structuredContent"]["limit"],
+        json!(1)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let rejected = app
+        .clone()
+        .oneshot(call_request(
+            "strict",
+            Some(json!({"limit": 1, "bogus": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected = json_body(rejected).await;
+    assert_eq!(rejected["error"]["code"], json!(-32602));
+    let message = rejected["error"]["message"].as_str().expect("message");
+    assert!(message.contains("strict") && message.contains("bogus"));
+    assert!(message.contains("limit"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "rejection must not dispatch"
+    );
+
+    let open = app
+        .oneshot(call_request("open", Some(json!({"bogus": true}))))
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::OK);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "open schema still dispatches"
+    );
 }

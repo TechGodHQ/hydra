@@ -26,6 +26,20 @@ authorized by this section.
   read-only GET contract route read from one committed
   `generated/contract.json`; artifacts remain byte-identical when neither
   surface is set.
+- HYDRA-42 — generated HTTP handlers now reject undeclared inputs before the
+  consumer dispatch runs: an undeclared query key or top-level JSON body key
+  returns `400` with `{"error":"undeclared input","operation":…,"location":…,"key":…,"declared":[…]}`
+  on unary, raw-request and raw-response routes, including operations that
+  declare no query parameters. Both MCP runtimes reject a tool argument that
+  is not in the tool's `inputSchema` properties when the schema sets
+  `additionalProperties: false`, with JSON-RPC `-32602` naming the tool, the
+  argument and the declared names; the consumer dispatch is not called.
+  Generated code also exposes `GENERATED_INPUT_NAMES` and
+  `reject_undeclared_query` so hand-bound SSE handlers apply the same check.
+  **This is on by default with no off switch.** Callers that send only
+  declared inputs, including an omitted optional input, are unchanged; callers
+  that send undeclared query keys, top-level body keys or MCP arguments will
+  start receiving errors.
 
 ## v0.4.1 — 2026-12-17
 

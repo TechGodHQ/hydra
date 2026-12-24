@@ -165,6 +165,28 @@ async fn rejected_write_requests_preserve_fixture(address: SocketAddr) {
     assert!(!headers.to_ascii_lowercase().contains("mcp-session-id"));
     println!("POST tools/call undeclared_fixture_tool => HTTP {status} {unknown_tool}");
 
+    // An argument the generated schema does not declare is rejected before
+    // the consumer dispatch runs; the fixture stays unchanged (HYDRA-42).
+    let mut bogus_params = metadata();
+    bogus_params["name"] = json!("create_note");
+    bogus_params["arguments"] = json!({
+        "title": "undeclared fixture sentinel",
+        "body": "must not be dispatched",
+        "bogus": true
+    });
+    let (status, _, undeclared_argument) =
+        post_json(address, "tools/call", Some("create_note"), bogus_params, 10).await;
+    assert_eq!(status, 400);
+    assert_eq!(undeclared_argument["error"]["code"], -32602);
+    let message = undeclared_argument["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(message.contains("create_note") && message.contains("bogus"));
+    assert!(message.contains("title") && message.contains("body"));
+    println!(
+        "POST tools/call create_note (undeclared argument) => HTTP {status} {undeclared_argument}"
+    );
+
     let mut stats_params = metadata();
     stats_params["name"] = json!("note_stats");
     stats_params["arguments"] = json!({});

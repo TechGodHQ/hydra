@@ -410,9 +410,15 @@ pub fn bind_runtime_sse_subscribe_events(router: Router<AppState>) -> Router<App
     router.route("/events/stream", get(runtime_sse_subscribe_events))
 }
 
-async fn runtime_sse_subscribe_events()
--> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let events = [
+async fn runtime_sse_subscribe_events(
+    axum::extract::Query(query): axum::extract::Query<std::collections::BTreeMap<String, String>>,
+) -> axum::response::Response {
+    let input_names = generated::declared_input_names("subscribe_events")
+        .expect("generated subscribe_events input names");
+    if let Some(response) = generated::reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    let events: [Result<Event, Infallible>; 2] = [
         Ok(Event::default()
             .event("note.created")
             .data(r#"{"id":"n1"}"#)),
@@ -420,7 +426,7 @@ async fn runtime_sse_subscribe_events()
             .event("note.updated")
             .data(r#"{"id":"n1","title":"fixture"}"#)),
     ];
-    Sse::new(futures_util::stream::iter(events))
+    Sse::new(futures_util::stream::iter(events)).into_response()
 }
 
 /// Build the full HTTP router for the notes service.

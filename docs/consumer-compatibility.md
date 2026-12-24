@@ -73,6 +73,43 @@ This is an opt-in generator capability, not a consumer repin, release,
 publication or deployment. Consumers that do not set the new field need no
 source or artifact change.
 
+## Unreleased: undeclared inputs are rejected (HYDRA-42)
+
+This behavior change is **on by default**; there is no configuration knob to
+disable it. It applies to regenerated artifacts and therefore reaches a
+consumer only when that consumer repins Hydra and regenerates. Consumers still
+pinned to an older tag keep their current generated code and behavior.
+
+- Generated HTTP handlers reject an undeclared query key and an undeclared
+  top-level JSON body key before calling the consumer dispatch function. The
+  response is `400` with one JSON object shape for both locations:
+  `{"error":"undeclared input","operation":"<op>","location":"query"|"body","key":"<key>","declared":["<declared names>"]}`.
+  This covers unary, raw-request and raw-response handlers, and operations that
+  declare no query parameters now reject any query key. Nested body values are
+  unchanged — the check is top-level only, as declared.
+- Both MCP runtimes (`hydra-mcp-http`, `hydra-mcp-stdio`) reject a tool
+  argument that is not in the tool's `inputSchema` properties when that schema
+  sets `additionalProperties: false`. The call fails with JSON-RPC `-32602`
+  whose message names the tool, the undeclared argument and the declared
+  names; the consumer dispatch is not called. Tools whose schema does not set
+  `additionalProperties: false` are unchanged.
+- Generated `http.rs` now also exposes `GeneratedInputNames`,
+  `GENERATED_INPUT_NAMES`, `declared_input_names`, `reject_undeclared_query`
+  and `reject_undeclared_body`. Handwritten handlers for streaming operations
+  (SSE routes are bound by hand) must call the same helper if they want the
+  identical check; `examples/notes` does so for `subscribe_events`.
+- Compatibility: callers that send only declared inputs — including an omitted
+  optional input — behave exactly as before. Callers that today send misspelled
+  or invented query keys, top-level body keys or MCP tool arguments will start
+  receiving errors instead of silent success. Each consumer repository must
+  audit its own callers before taking a release that contains this change; the
+  ticket records that Rite, Litany, GitSpin and Docket callers were not
+  checked here, and the comms email digest query string was unconfirmed.
+- This adds no Cargo model or configuration field, so there is no struct-literal
+  source edit. The only source-visible additions are the generated helper
+  items above. Repin, regeneration, publication and deployment remain separately
+  authorized in each repository.
+
 ## Direct Cargo consumers (git tag pin)
 
 ### Iris

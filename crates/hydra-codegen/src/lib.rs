@@ -702,11 +702,7 @@ impl HttpImportPlan {
                     .iter()
                     .any(|p| p.location == ParameterLocation::Path)
             }),
-            query: any(&|o| {
-                o.parameters
-                    .iter()
-                    .any(|p| p.location == ParameterLocation::Query)
-            }),
+            query: !unary_ops.is_empty(),
             // Raw-request handlers extract the body as bytes themselves,
             // so only non-raw unary operations pull in the Json extractor.
             body_json: any(&|o| {
@@ -782,6 +778,7 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
         push_raw_input_struct(&mut out);
     }
     push_generated_routes(&mut out, definition);
+    push_input_names_table(&mut out, definition);
     push_fmt!(
         out,
         "pub fn generated_router() -> Router<{}> {{\n",
@@ -837,6 +834,106 @@ fn push_generated_routes(out: &mut String, definition: &ApiDefinition) {
     out.push_str("];\n\n");
 }
 
+/// Emit the declared-input-name table and the shared undeclared-input
+/// rejection helpers used by generated handlers and hand-bound SSE bindings.
+///
+/// The table carries only names declared in the definition — nothing is
+/// inferred. Every HTTP operation (including SSE) is listed so a handwritten
+/// streaming handler can apply the same check.
+fn push_input_names_table(out: &mut String, definition: &ApiDefinition) {
+    out.push_str("/// Declared input names for one generated operation.\n");
+    out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+    out.push_str("pub struct GeneratedInputNames {\n");
+    out.push_str("    pub name: &'static str,\n");
+    out.push_str("    pub path: &'static [&'static str],\n");
+    out.push_str("    pub query: &'static [&'static str],\n");
+    out.push_str("    pub body: &'static [&'static str],\n");
+    out.push_str("}\n\n");
+    out.push_str("/// Every generated HTTP operation and the inputs it declares.\n");
+    out.push_str("pub const GENERATED_INPUT_NAMES: &[GeneratedInputNames] = &[\n");
+    for operation in http_operations(definition) {
+        out.push_str("    GeneratedInputNames { name: ");
+        out.push_str(&rust_string_literal(&operation.name));
+        for (location, literal) in [
+            (ParameterLocation::Path, "path"),
+            (ParameterLocation::Query, "query"),
+            (ParameterLocation::Body, "body"),
+        ] {
+            out.push_str(", ");
+            out.push_str(literal);
+            out.push_str(": &[");
+            let mut first = true;
+            for parameter in operation
+                .parameters
+                .iter()
+                .filter(|parameter| parameter.location == location)
+            {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push_str(&rust_string_literal(&parameter.name));
+            }
+            out.push(']');
+        }
+        out.push_str(" },\n");
+    }
+    out.push_str("];\n\n");
+    out.push_str("/// Look up the declared input names for one operation.\n");
+    out.push_str("#[must_use]\n");
+    out.push_str("pub fn declared_input_names(operation: &str) -> Option<GeneratedInputNames> {\n");
+    out.push_str("    GENERATED_INPUT_NAMES\n");
+    out.push_str("        .iter()\n");
+    out.push_str("        .copied()\n");
+    out.push_str("        .find(|names| names.name == operation)\n");
+    out.push_str("}\n\n");
+    out.push_str("fn undeclared_input_response(\n");
+    out.push_str("    names: &GeneratedInputNames,\n");
+    out.push_str("    location: &str,\n");
+    out.push_str("    key: &str,\n");
+    out.push_str(") -> Response {\n");
+    out.push_str("    let declared = match location {\n");
+    out.push_str("        \"query\" => names.query,\n");
+    out.push_str("        _ => names.body,\n");
+    out.push_str("    };\n");
+    out.push_str("    let body = serde_json::json!({\n");
+    out.push_str("        \"error\": \"undeclared input\",\n");
+    out.push_str("        \"operation\": names.name,\n");
+    out.push_str("        \"location\": location,\n");
+    out.push_str("        \"key\": key,\n");
+    out.push_str("        \"declared\": declared,\n");
+    out.push_str("    });\n");
+    out.push_str("    Response::builder()\n");
+    out.push_str("        .status(400)\n");
+    out.push_str("        .header(\"content-type\", \"application/json\")\n");
+    out.push_str("        .body(axum::body::Body::from(body.to_string()))\n");
+    out.push_str("        .expect(\"generated undeclared-input response is valid\")\n");
+    out.push_str("}\n\n");
+    out.push_str("/// Reject the first undeclared query key with a 400 naming the\n");
+    out.push_str("/// operation, the key and the declared names.\n");
+    out.push_str("pub fn reject_undeclared_query(\n");
+    out.push_str("    names: &GeneratedInputNames,\n");
+    out.push_str("    query: &BTreeMap<String, String>,\n");
+    out.push_str(") -> Option<Response> {\n");
+    out.push_str("    query\n");
+    out.push_str("        .keys()\n");
+    out.push_str("        .find(|key| !names.query.contains(&key.as_str()))\n");
+    out.push_str("        .map(|key| undeclared_input_response(names, \"query\", key))\n");
+    out.push_str("}\n\n");
+    out.push_str("/// Reject the first undeclared top-level body key with a 400 naming\n");
+    out.push_str("/// the operation, the key and the declared names.\n");
+    out.push_str("pub fn reject_undeclared_body(\n");
+    out.push_str("    names: &GeneratedInputNames,\n");
+    out.push_str("    body: &Value,\n");
+    out.push_str(") -> Option<Response> {\n");
+    out.push_str("    let object = body.as_object()?;\n");
+    out.push_str("    object\n");
+    out.push_str("        .keys()\n");
+    out.push_str("        .find(|key| !names.body.contains(&key.as_str()))\n");
+    out.push_str("        .map(|key| undeclared_input_response(names, \"body\", key))\n");
+    out.push_str("}\n\n");
+}
+
 /// Emit the contract constant and read-only route handler served by the
 /// opt-in HTTP `describe` surface.
 fn push_http_describe_surface(out: &mut String) {
@@ -862,12 +959,8 @@ fn push_unary_handler(out: &mut String, operation: &Operation, config: &Generate
         .parameters
         .iter()
         .any(|parameter| parameter.location == ParameterLocation::Path);
-    let has_query = operation
-        .parameters
-        .iter()
-        .any(|parameter| parameter.location == ParameterLocation::Query);
     if operation.is_raw_request() {
-        push_raw_handler(out, operation, config, has_path, has_query);
+        push_raw_handler(out, operation, config, has_path);
         return;
     }
     let has_body = operation
@@ -875,7 +968,7 @@ fn push_unary_handler(out: &mut String, operation: &Operation, config: &Generate
         .iter()
         .any(|parameter| parameter.location == ParameterLocation::Body);
     if operation.is_raw_response() {
-        push_raw_response_handler(out, operation, config, has_path, has_query, has_body);
+        push_raw_response_handler(out, operation, config, has_path, has_body);
         return;
     }
 
@@ -890,13 +983,24 @@ fn push_unary_handler(out: &mut String, operation: &Operation, config: &Generate
     if has_path {
         out.push_str("    Path(path): Path<BTreeMap<String, String>>,\n");
     }
-    if has_query {
-        out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
-    }
+    out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
     if has_body {
         out.push_str("    Json(body): Json<Value>,\n");
     }
     out.push_str(") -> Response {\n");
+    push_fmt!(
+        out,
+        "    let input_names = declared_input_names({}).expect(\"generated operation input names are present\");\n",
+        rust_string_literal(&operation.name)
+    );
+    out.push_str("    if let Some(response) = reject_undeclared_query(&input_names, &query) {\n");
+    out.push_str("        return response;\n");
+    out.push_str("    }\n");
+    if has_body {
+        out.push_str("    if let Some(response) = reject_undeclared_body(&input_names, &body) {\n");
+        out.push_str("        return response;\n");
+        out.push_str("    }\n");
+    }
     push_fmt!(out, "    {}(\n", config.http_dispatch_fn);
     out.push_str("        &state,\n");
     out.push_str("        ");
@@ -908,11 +1012,7 @@ fn push_unary_handler(out: &mut String, operation: &Operation, config: &Generate
     } else {
         out.push_str("            path: BTreeMap::new(),\n");
     }
-    if has_query {
-        out.push_str("            query,\n");
-    } else {
-        out.push_str("            query: BTreeMap::new(),\n");
-    }
+    out.push_str("            query,\n");
     if has_body {
         out.push_str("            body,\n");
     } else {
@@ -932,7 +1032,6 @@ fn push_raw_handler(
     operation: &Operation,
     config: &GenerateConfig,
     has_path: bool,
-    has_query: bool,
 ) {
     out.push_str("async fn ");
     out.push_str(&operation.name);
@@ -945,14 +1044,20 @@ fn push_raw_handler(
     if has_path {
         out.push_str("    Path(path): Path<BTreeMap<String, String>>,\n");
     }
-    if has_query {
-        out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
-    }
+    out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
     // HeaderMap before Bytes: extractors run in declaration order and the
     // body must be buffered last.
     out.push_str("    headers: HeaderMap,\n");
     out.push_str("    raw_body: Bytes,\n");
     out.push_str(") -> Response {\n");
+    push_fmt!(
+        out,
+        "    let input_names = declared_input_names({}).expect(\"generated operation input names are present\");\n",
+        rust_string_literal(&operation.name)
+    );
+    out.push_str("    if let Some(response) = reject_undeclared_query(&input_names, &query) {\n");
+    out.push_str("        return response;\n");
+    out.push_str("    }\n");
     out.push_str("    let headers: BTreeMap<String, String> = headers\n");
     out.push_str("        .iter()\n");
     out.push_str("        .filter_map(|(name, value)| {\n");
@@ -973,11 +1078,7 @@ fn push_raw_handler(
     } else {
         out.push_str("            path: BTreeMap::new(),\n");
     }
-    if has_query {
-        out.push_str("            query,\n");
-    } else {
-        out.push_str("            query: BTreeMap::new(),\n");
-    }
+    out.push_str("            query,\n");
     out.push_str("            headers,\n");
     out.push_str("            raw_body: raw_body.to_vec(),\n");
     out.push_str("        },\n");
@@ -993,7 +1094,6 @@ fn push_raw_response_handler(
     operation: &Operation,
     config: &GenerateConfig,
     has_path: bool,
-    has_query: bool,
     has_body: bool,
 ) {
     out.push_str("async fn ");
@@ -1007,13 +1107,24 @@ fn push_raw_response_handler(
     if has_path {
         out.push_str("    Path(path): Path<BTreeMap<String, String>>,\n");
     }
-    if has_query {
-        out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
-    }
+    out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
     if has_body {
         out.push_str("    Json(body): Json<Value>,\n");
     }
     out.push_str(") -> Response {\n");
+    push_fmt!(
+        out,
+        "    let input_names = declared_input_names({}).expect(\"generated operation input names are present\");\n",
+        rust_string_literal(&operation.name)
+    );
+    out.push_str("    if let Some(response) = reject_undeclared_query(&input_names, &query) {\n");
+    out.push_str("        return response;\n");
+    out.push_str("    }\n");
+    if has_body {
+        out.push_str("    if let Some(response) = reject_undeclared_body(&input_names, &body) {\n");
+        out.push_str("        return response;\n");
+        out.push_str("    }\n");
+    }
     out.push_str("    let response_body: Vec<u8> = ");
     out.push_str(&config.http_raw_response_dispatch_fn);
     out.push_str("(\n        &state,\n        ");
@@ -1024,11 +1135,7 @@ fn push_raw_response_handler(
     } else {
         out.push_str("            path: BTreeMap::new(),\n");
     }
-    if has_query {
-        out.push_str("            query,\n");
-    } else {
-        out.push_str("            query: BTreeMap::new(),\n");
-    }
+    out.push_str("            query,\n");
     if has_body {
         out.push_str("            body,\n");
     } else {

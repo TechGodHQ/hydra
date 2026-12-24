@@ -5,7 +5,12 @@
 //! dispatch closure; it never infers an endpoint path, operation semantics,
 //! parameter locations, authentication policy, or host lifecycle.
 
-use std::{collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -93,6 +98,9 @@ struct ServerState {
     server_version: String,
     tools: Vec<Value>,
     tool_names: BTreeSet<String>,
+    /// Per-tool declared argument names, present only when the tool's
+    /// `inputSchema` sets `additionalProperties: false`.
+    tool_argument_restrictions: BTreeMap<String, Option<BTreeSet<String>>>,
     origin_policy: OriginPolicy,
     dispatch: Arc<Dispatch>,
 }
@@ -112,14 +120,15 @@ where
     Fut: Future<Output = Result<Value, String>> + Send + 'static,
 {
     validate_origin_policy(&config.origin_policy)?;
-    let (tools, tool_names) = normalize_tools(config.tools)?;
+    let normalized = normalize_tools(config.tools)?;
     let dispatch: Arc<Dispatch> =
         Arc::new(move |name, arguments| Box::pin(dispatch(name, arguments)));
     let state = Arc::new(ServerState {
         server_name: config.server_name,
         server_version: config.server_version,
-        tools,
-        tool_names,
+        tools: normalized.tools,
+        tool_names: normalized.names,
+        tool_argument_restrictions: normalized.argument_restrictions,
         origin_policy: config.origin_policy,
         dispatch,
     });
@@ -386,6 +395,15 @@ async fn handle_tool_call(
         }
     };
 
+    if let Some(Some(allowed)) = state.tool_argument_restrictions.get(name)
+        && let Some(key) = arguments
+            .as_object()
+            .and_then(|arguments| arguments.keys().find(|key| !allowed.contains(*key)))
+    {
+        let message = undeclared_argument_message(name, key, allowed);
+        return rpc_error(id, StatusCode::BAD_REQUEST, -32602, &message, None);
+    }
+
     match (state.dispatch)(name.to_owned(), arguments).await {
         Ok(value) => success_response(
             id,
@@ -406,7 +424,14 @@ async fn handle_tool_call(
     }
 }
 
-fn normalize_tools(tools: Value) -> Result<(Vec<Value>, BTreeSet<String>), ConfigurationError> {
+#[derive(Debug)]
+struct NormalizedTools {
+    tools: Vec<Value>,
+    names: BTreeSet<String>,
+    argument_restrictions: BTreeMap<String, Option<BTreeSet<String>>>,
+}
+
+fn normalize_tools(tools: Value) -> Result<NormalizedTools, ConfigurationError> {
     let tools = match tools {
         Value::Array(tools) => tools,
         Value::Object(object) => object
@@ -426,6 +451,7 @@ fn normalize_tools(tools: Value) -> Result<(Vec<Value>, BTreeSet<String>), Confi
     };
 
     let mut names = BTreeSet::new();
+    let mut argument_restrictions = BTreeMap::new();
     for (index, tool) in tools.iter().enumerate() {
         let Some(object) = tool.as_object() else {
             return Err(ConfigurationError::InvalidManifest(format!(
@@ -462,8 +488,41 @@ fn normalize_tools(tools: Value) -> Result<(Vec<Value>, BTreeSet<String>), Confi
                 "tool {name} uses unsupported x-mcp-header"
             )));
         }
+        // Enforce declared argument names exactly when the manifest itself
+        // declares a closed object (`additionalProperties: false`). An open
+        // schema stays open; nothing is inferred from the tool name.
+        let restriction =
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                Some(
+                    schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .map_or_default(|properties| properties.keys().cloned().collect()),
+                )
+            } else {
+                None
+            };
+        argument_restrictions.insert(name.to_owned(), restriction);
     }
-    Ok((tools, names))
+    Ok(NormalizedTools {
+        tools,
+        names,
+        argument_restrictions,
+    })
+}
+
+/// Build the rejection message naming the tool, the undeclared argument and
+/// the declared argument names.
+fn undeclared_argument_message(tool: &str, key: &str, allowed: &BTreeSet<String>) -> String {
+    if allowed.is_empty() {
+        return format!("tool `{tool}` does not declare argument `{key}`; declared: (none)");
+    }
+    let declared = allowed
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("tool `{tool}` does not declare argument `{key}`; declared: {declared}")
 }
 
 fn contains_key(value: &Value, wanted: &str) -> bool {
@@ -613,9 +672,9 @@ mod tests {
                 {"name": "second", "inputSchema": {"type": "object"}}
             ]
         });
-        let (tools, names) = normalize_tools(manifest).unwrap();
-        assert_eq!(tools[0]["name"], "first");
-        assert!(names.contains("second"));
+        let normalized = normalize_tools(manifest).unwrap();
+        assert_eq!(normalized.tools[0]["name"], "first");
+        assert!(normalized.names.contains("second"));
     }
 
     #[test]
