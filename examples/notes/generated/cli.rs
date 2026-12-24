@@ -20,6 +20,8 @@ pub enum GeneratedCommand {
     AnnotateNote(AnnotateNoteArgs),
     /// Accept a source-agnostic, replayable batch of JSON events through every generated surface.
     IngestBatch(IngestBatchArgs),
+    /// Describe the generated contract: operations, inputs and locations.
+    Describe(DescribeArgs),
 }
 
 impl GeneratedCommand {
@@ -32,6 +34,7 @@ impl GeneratedCommand {
             Self::CompactNotes(_) => "compact_notes",
             Self::AnnotateNote(_) => "annotate_note",
             Self::IngestBatch(_) => "ingest_batch",
+            Self::Describe(_) => "describe",
         }
     }
 
@@ -44,6 +47,7 @@ impl GeneratedCommand {
             Self::CompactNotes(_args) => serde_json::json!({}),
             Self::AnnotateNote(args) => serde_json::json!({"note_id": args.note_id.clone(), "body": args.body.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
             Self::IngestBatch(args) => serde_json::json!({"replay_key": args.replay_key.clone(), "batch_hash": args.batch_hash.clone(), "events": args.events.clone().unwrap_or_default()}),
+            Self::Describe(_) => serde_json::json!({}),
         }
     }
 }
@@ -107,4 +111,145 @@ pub struct IngestBatchArgs {
     /// Ordered source events in the batch.
     #[arg(long = "event", action = clap::ArgAction::Append, required = true)]
     pub events: Option<Vec<String>>,
+}
+
+/// Arguments for the generated `describe` subcommand.
+#[derive(Debug, Clone, Args)]
+pub struct DescribeArgs {
+    /// Operation name to describe; omit to describe every operation.
+    pub operation: Option<String>,
+    /// Print the contract as machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl GeneratedCommand {
+    /// Handle the generated `describe` subcommand.
+    ///
+    /// Returns the process exit code when this is `Describe`; every
+    /// other command returns `None` so the caller dispatches normally.
+    pub fn describe(&self) -> Option<i32> {
+        match self {
+            Self::Describe(args) => Some(describe_contract(args)),
+            _ => None,
+        }
+    }
+}
+
+/// The generated contract document, compiled into this binary.
+pub const GENERATED_CONTRACT_JSON: &str = include_str!("contract.json");
+
+fn describe_contract(args: &DescribeArgs) -> i32 {
+    let contract: serde_json::Value = serde_json::from_str(GENERATED_CONTRACT_JSON)
+        .expect("generated `contract.json` is valid JSON");
+    let operations = contract
+        .get("operations")
+        .and_then(serde_json::Value::as_array)
+        .expect("generated `contract.json` carries an operations array");
+    if let Some(name) = args.operation.as_deref() {
+        let Some(operation) = operations.iter().find(|operation| {
+            operation.get("name").and_then(serde_json::Value::as_str) == Some(name)
+        }) else {
+            eprintln!("unknown operation: {name}");
+            return 2;
+        };
+        if args.json {
+            return print_json(operation);
+        }
+        println!("{}", render_operation(operation));
+        return 0;
+    }
+    if args.json {
+        return print_json(&contract);
+    }
+    for (index, operation) in operations.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        println!("{}", render_operation(operation));
+    }
+    0
+}
+
+fn print_json(value: &serde_json::Value) -> i32 {
+    match serde_json::to_string_pretty(value) {
+        Ok(rendered) => {
+            println!("{rendered}");
+            0
+        }
+        Err(error) => {
+            eprintln!("failed to render contract: {error}");
+            1
+        }
+    }
+}
+
+fn render_operation(operation: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        operation
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut lines = vec![format!(
+        "{} — {} {}",
+        text("name"),
+        text("method"),
+        text("path")
+    )];
+    let description = text("description");
+    if !description.is_empty() {
+        lines.push(format!("  {description}"));
+    }
+    let read = operation
+        .get("read")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let surfaces = operation
+        .get("surfaces")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(String::new, |items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    lines.push(format!(
+        "  read: {read}; output: {}; delivery: {}; surfaces: {surfaces}",
+        text("output_type"),
+        text("delivery")
+    ));
+    let parameters: &[serde_json::Value] = operation
+        .get("parameters")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    if parameters.is_empty() {
+        lines.push("  inputs: none".to_owned());
+    } else {
+        lines.push("  inputs:".to_owned());
+        for parameter in parameters {
+            let field = |key: &str| {
+                parameter
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let required = parameter
+                .get("required")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            lines.push(format!(
+                "    - {} ({}, {}, {}): {}",
+                field("name"),
+                field("location"),
+                if required { "required" } else { "optional" },
+                field("type"),
+                field("description")
+            ));
+        }
+    }
+    lines.join("\n")
 }

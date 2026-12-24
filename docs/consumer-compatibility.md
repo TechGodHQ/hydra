@@ -37,6 +37,42 @@ Consequences for a prospective repin to `v0.4.0`:
 - A repin is separately authorized work in each consumer repository. This
   inventory authorizes no repin, regeneration, publication or deployment.
 
+## Unreleased: opt-in generated `describe` surface (HYDRA-41)
+
+`GenerateConfig` gains one defaulted field, `describe`, with two optional
+surfaces. Both are off by default; with neither set, the existing four artifacts
+(`cli.rs`, `http.rs`, `mcp.json`, `ts-client/index.ts`) stay byte-identical and
+no `contract.json` is written or checked. `GeneratedArtifacts` gains
+`contract_json: Option<String>`, populated only when a surface is enabled.
+Rust struct literals of `GenerateConfig` must add `describe` (or
+`..Default::default()`); YAML loaders need no change.
+
+- `describe.cli: true` generates a `Describe` variant, `DescribeArgs`, and a
+  `GeneratedCommand::describe(&self) -> Option<i32>` helper into `cli.rs`. The
+  contract is compiled into the binary through `include_str!("contract.json")`.
+  A consumer CLI must call that helper before its normal dispatch and exit with
+  the returned code; otherwise the variant falls through to the ordinary
+  operation path. `describe` prints readable text, `describe --json` prints the
+  document, and `describe OPERATION` prints one operation or exits non-zero with
+  stderr only.
+- `describe.http_path: "/contract"` generates a read-only GET route at that
+  exact static path inside the generated router, so the consumer's existing
+  auth layer covers it. The handler returns the same `generated/contract.json`
+  bytes with `application/json`.
+- Enabling either surface writes and checks `generated/contract.json`, a stable
+  document with one object per operation (sorted by operation name; parameters
+  sorted by name) carrying name, description, method, path, read, output_type,
+  declared parameters and locations, declared schema subtrees, delivery,
+  surfaces (the declared allowlist, or the effective generated surfaces when
+  none is declared), cli_command, and declared HTTP error responses.
+- Validation rejects a `describe` CLI command-name collision, a route-path
+  collision with any generated HTTP operation, a non-`/` or placeholder-bearing
+  `http_path`, and unknown `describe` config keys.
+
+This is an opt-in generator capability, not a consumer repin, release,
+publication or deployment. Consumers that do not set the new field need no
+source or artifact change.
+
 ## Direct Cargo consumers (git tag pin)
 
 ### Iris

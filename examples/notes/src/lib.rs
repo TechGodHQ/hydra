@@ -449,6 +449,10 @@ pub async fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let state = AppState::with_fixtures();
 
+    if let Some(exit_code) = cli.command.describe() {
+        std::process::exit(exit_code);
+    }
+
     if let generated_cli::GeneratedCommand::CompactNotes(_) = cli.command {
         let removed = compact_notes(&state).await;
         println!("compacted: removed {removed} empty notes");

@@ -29,6 +29,31 @@ macro_rules! push_fmt {
 /// the generated module and the Hydra README.
 const SSE_TS_RUNTIME: &str = include_str!("sse_runtime.ts");
 
+/// Opt-in configuration for the generated `describe` contract surface.
+///
+/// The contract document (`generated/contract.json`) is generated only when
+/// at least one surface is enabled. `cli` generates a `describe` subcommand
+/// into `cli.rs`; `http_path` generates a read-only GET route at that exact
+/// path inside the generated router. Both read the same compiled document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeConfig {
+    /// Emit the generated `describe` CLI subcommand.
+    #[serde(default)]
+    pub cli: bool,
+    /// Emit a read-only GET route at this exact static path, e.g. `/contract`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
+}
+
+impl DescribeConfig {
+    /// Whether any describe surface is enabled.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.cli || self.http_path.is_some()
+    }
+}
+
 /// Generation options: the per-project knobs that iris hard-coded.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct GenerateConfig {
@@ -59,6 +84,11 @@ pub struct GenerateConfig {
     /// Exported class name for the generated TypeScript client.
     #[serde(default = "default_ts_client_name")]
     pub ts_client_name: String,
+    /// Optional generated `describe` contract surface. Disabled by default:
+    /// with neither `cli` nor `http_path` set the four existing artifacts
+    /// stay byte-identical.
+    #[serde(default)]
+    pub describe: DescribeConfig,
 }
 
 fn default_sse_binding_prefix() -> String {
@@ -91,6 +121,7 @@ impl Default for GenerateConfig {
             http_raw_response_dispatch_fn: default_http_raw_response_dispatch_fn(),
             generator_name: default_generator_name(),
             ts_client_name: default_ts_client_name(),
+            describe: DescribeConfig::default(),
         }
     }
 }
@@ -122,11 +153,19 @@ impl GenerateConfig {
 /// Generate all committed artifacts for a definition.
 #[must_use]
 pub fn generate_all(definition: &ApiDefinition, config: &GenerateConfig) -> GeneratedArtifacts {
+    assert!(
+        validate_describe_generation(definition, config).is_ok(),
+        "invalid describe generation configuration or collision"
+    );
     GeneratedArtifacts {
-        cli_rs: generate_cli(definition),
+        cli_rs: generate_cli(definition, config),
         http_rs: generate_http(definition, config),
         mcp_json: generate_mcp(definition),
         ts_client_ts: generate_ts_client(definition, config),
+        contract_json: config
+            .describe
+            .enabled()
+            .then(|| generate_contract(definition)),
     }
 }
 
@@ -137,7 +176,53 @@ pub fn generate_all(definition: &ApiDefinition, config: &GenerateConfig) -> Gene
 /// combinations produce structured errors rather than reaching the generator's
 /// defensive assertion.
 pub fn validate_generation(definition: &ApiDefinition, config: &GenerateConfig) -> Result<()> {
-    validate_ts_client_generation(definition, config)
+    validate_ts_client_generation(definition, config)?;
+    validate_describe_generation(definition, config)
+}
+
+/// Validate the opt-in generated `describe` surface configuration.
+///
+/// Enabling a surface must not shadow an existing generated command or route.
+fn validate_describe_generation(definition: &ApiDefinition, config: &GenerateConfig) -> Result<()> {
+    if config.describe.cli {
+        for operation in definition
+            .operations
+            .iter()
+            .filter(|operation| operation.generates_cli())
+        {
+            let command = operation
+                .cli_command
+                .clone()
+                .unwrap_or_else(|| operation.name.clone());
+            anyhow::ensure!(
+                command != "describe",
+                "generated `describe` subcommand collides with operation {} CLI command",
+                operation.name
+            );
+        }
+    }
+    if let Some(path) = &config.describe.http_path {
+        anyhow::ensure!(
+            path.starts_with('/'),
+            "describe.http_path must start with /: {path}"
+        );
+        anyhow::ensure!(
+            !path.contains(['{', '}']),
+            "describe.http_path must be a static path without placeholders: {path}"
+        );
+        for operation in definition
+            .operations
+            .iter()
+            .filter(|operation| operation.generates_http())
+        {
+            anyhow::ensure!(
+                operation.path != *path,
+                "describe.http_path {path} collides with operation {} HTTP route",
+                operation.name
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Generated artifact bundle.
@@ -151,6 +236,9 @@ pub struct GeneratedArtifacts {
     pub mcp_json: String,
     /// Generated fetch-based TypeScript client module.
     pub ts_client_ts: String,
+    /// Generated contract document, present only when a `describe` surface is
+    /// opted in.
+    pub contract_json: Option<String>,
 }
 
 /// Write generated artifacts under a directory.
@@ -160,6 +248,9 @@ pub fn write_generated(dir: impl AsRef<Path>, artifacts: &GeneratedArtifacts) ->
     write_if_changed(dir.join("cli.rs"), &artifacts.cli_rs)?;
     write_if_changed(dir.join("http.rs"), &artifacts.http_rs)?;
     write_if_changed(dir.join("mcp.json"), &artifacts.mcp_json)?;
+    if let Some(contract) = &artifacts.contract_json {
+        write_if_changed(dir.join("contract.json"), contract)?;
+    }
     let ts_dir = dir.join("ts-client");
     fs::create_dir_all(&ts_dir).with_context(|| format!("create {}", ts_dir.display()))?;
     write_if_changed(ts_dir.join("index.ts"), &artifacts.ts_client_ts)?;
@@ -181,6 +272,9 @@ pub fn verify_generated(
     compare_file(dir.join("cli.rs"), &expected.cli_rs)?;
     compare_file(dir.join("http.rs"), &expected.http_rs)?;
     compare_file(dir.join("mcp.json"), &expected.mcp_json)?;
+    if let Some(contract) = &expected.contract_json {
+        compare_file(dir.join("contract.json"), contract)?;
+    }
     compare_file(
         dir.join("ts-client").join("index.ts"),
         &expected.ts_client_ts,
@@ -190,7 +284,7 @@ pub fn verify_generated(
 
 // ── CLI surface ────────────────────────────────────────────────────────────
 
-fn generate_cli(definition: &ApiDefinition) -> String {
+fn generate_cli(definition: &ApiDefinition, config: &GenerateConfig) -> String {
     let mut out = generated_header("CLI command structs generated from the API definition");
     out.push_str("use clap::{Args, Subcommand};\n");
     out.push_str("use serde::{Deserialize, Serialize};\n\n");
@@ -204,6 +298,12 @@ fn generate_cli(definition: &ApiDefinition) -> String {
         out.push_str(&cli_variant_name(operation));
         out.push_str("Args),\n");
     }
+    if config.describe.cli {
+        out.push_str(
+            "    /// Describe the generated contract: operations, inputs and locations.\n",
+        );
+        out.push_str("    Describe(DescribeArgs),\n");
+    }
     out.push_str("}\n\n");
 
     out.push_str("impl GeneratedCommand {\n");
@@ -215,6 +315,9 @@ fn generate_cli(definition: &ApiDefinition) -> String {
         out.push_str("(_) => ");
         out.push_str(&rust_string_literal(&operation.name));
         out.push_str(",\n");
+    }
+    if config.describe.cli {
+        out.push_str("            Self::Describe(_) => \"describe\",\n");
     }
     out.push_str("        }\n");
     out.push_str("    }\n\n");
@@ -241,19 +344,36 @@ fn generate_cli(definition: &ApiDefinition) -> String {
         }
         out.push_str("}),\n");
     }
+    if config.describe.cli {
+        out.push_str("            Self::Describe(_) => serde_json::json!({}),\n");
+    }
     out.push_str("        }\n");
     out.push_str("    }\n");
     out.push_str("}\n\n");
 
+    push_cli_args_structs(&mut out, definition);
+
+    if config.describe.cli {
+        push_describe_cli(&mut out);
+    }
+
+    if out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
+}
+
+/// Emit one clap `Args` struct per CLI-generating operation.
+fn push_cli_args_structs(out: &mut String, definition: &ApiDefinition) {
     for operation in cli_operations(definition) {
         out.push_str("#[derive(Debug, Clone, Serialize, Deserialize, Args)]\n");
         out.push_str("pub struct ");
         out.push_str(&cli_variant_name(operation));
         out.push_str("Args {\n");
         for parameter in &operation.parameters {
-            push_doc_comment(&mut out, "    ", &parameter.description);
+            push_doc_comment(out, "    ", &parameter.description);
             emit_cli_field(
-                &mut out,
+                out,
                 &parameter.name,
                 parameter.ty.rust_type(),
                 parameter.location == ParameterLocation::Path,
@@ -263,9 +383,9 @@ fn generate_cli(definition: &ApiDefinition) -> String {
             );
             if let Some(cli) = &parameter.cli {
                 for companion in &cli.companions {
-                    push_doc_comment(&mut out, "    ", &companion.description);
+                    push_doc_comment(out, "    ", &companion.description);
                     emit_cli_field(
-                        &mut out,
+                        out,
                         &companion.field,
                         "String",
                         false,
@@ -277,16 +397,169 @@ fn generate_cli(definition: &ApiDefinition) -> String {
             }
         }
         for output_flag in &operation.cli_output_flags {
-            push_doc_comment(&mut out, "    ", &output_flag.description);
-            emit_cli_output_flag(&mut out, output_flag);
+            push_doc_comment(out, "    ", &output_flag.description);
+            emit_cli_output_flag(out, output_flag);
         }
         out.push_str("}\n\n");
     }
+}
 
-    if out.ends_with("\n\n") {
-        out.pop();
-    }
-    out
+/// Emit the opt-in generated `describe` subcommand and its compiled-in data.
+fn push_describe_cli(out: &mut String) {
+    out.push_str("/// Arguments for the generated `describe` subcommand.\n");
+    out.push_str("#[derive(Debug, Clone, Args)]\n");
+    out.push_str("pub struct DescribeArgs {\n");
+    out.push_str("    /// Operation name to describe; omit to describe every operation.\n");
+    out.push_str("    pub operation: Option<String>,\n");
+    out.push_str("    /// Print the contract as machine-readable JSON.\n");
+    out.push_str("    #[arg(long)]\n");
+    out.push_str("    pub json: bool,\n");
+    out.push_str("}\n\n");
+
+    out.push_str("impl GeneratedCommand {\n");
+    out.push_str("    /// Handle the generated `describe` subcommand.\n");
+    out.push_str("    ///\n");
+    out.push_str("    /// Returns the process exit code when this is `Describe`; every\n");
+    out.push_str("    /// other command returns `None` so the caller dispatches normally.\n");
+    out.push_str("    pub fn describe(&self) -> Option<i32> {\n");
+    out.push_str("        match self {\n");
+    out.push_str("            Self::Describe(args) => Some(describe_contract(args)),\n");
+    out.push_str("            _ => None,\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    out.push_str("/// The generated contract document, compiled into this binary.\n");
+    out.push_str("pub const GENERATED_CONTRACT_JSON: &str = include_str!(\"contract.json\");\n\n");
+
+    push_describe_helpers(out);
+}
+
+/// Emit the generated `describe` rendering helpers.
+fn push_describe_helpers(out: &mut String) {
+    out.push_str("fn describe_contract(args: &DescribeArgs) -> i32 {\n");
+    out.push_str(
+        "    let contract: serde_json::Value = serde_json::from_str(GENERATED_CONTRACT_JSON)\n",
+    );
+    out.push_str("        .expect(\"generated `contract.json` is valid JSON\");\n");
+    out.push_str("    let operations = contract\n");
+    out.push_str("        .get(\"operations\")\n");
+    out.push_str("        .and_then(serde_json::Value::as_array)\n");
+    out.push_str("        .expect(\"generated `contract.json` carries an operations array\");\n");
+    out.push_str("    if let Some(name) = args.operation.as_deref() {\n");
+    out.push_str("        let Some(operation) = operations.iter().find(|operation| {\n");
+    out.push_str(
+        "            operation.get(\"name\").and_then(serde_json::Value::as_str) == Some(name)\n",
+    );
+    out.push_str("        }) else {\n");
+    out.push_str("            eprintln!(\"unknown operation: {name}\");\n");
+    out.push_str("            return 2;\n");
+    out.push_str("        };\n");
+    out.push_str("        if args.json {\n");
+    out.push_str("            return print_json(operation);\n");
+    out.push_str("        }\n");
+    out.push_str("        println!(\"{}\", render_operation(operation));\n");
+    out.push_str("        return 0;\n");
+    out.push_str("    }\n");
+    out.push_str("    if args.json {\n");
+    out.push_str("        return print_json(&contract);\n");
+    out.push_str("    }\n");
+    out.push_str("    for (index, operation) in operations.iter().enumerate() {\n");
+    out.push_str("        if index > 0 {\n");
+    out.push_str("            println!();\n");
+    out.push_str("        }\n");
+    out.push_str("        println!(\"{}\", render_operation(operation));\n");
+    out.push_str("    }\n");
+    out.push_str("    0\n");
+    out.push_str("}\n\n");
+
+    out.push_str("fn print_json(value: &serde_json::Value) -> i32 {\n");
+    out.push_str("    match serde_json::to_string_pretty(value) {\n");
+    out.push_str("        Ok(rendered) => {\n");
+    out.push_str("            println!(\"{rendered}\");\n");
+    out.push_str("            0\n");
+    out.push_str("        }\n");
+    out.push_str("        Err(error) => {\n");
+    out.push_str("            eprintln!(\"failed to render contract: {error}\");\n");
+    out.push_str("            1\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+
+    push_describe_renderer(out);
+}
+
+/// Emit the readable one-operation renderer used by `describe`.
+fn push_describe_renderer(out: &mut String) {
+    out.push_str("fn render_operation(operation: &serde_json::Value) -> String {\n");
+    out.push_str("    let text = |key: &str| {\n");
+    out.push_str("        operation\n");
+    out.push_str("            .get(key)\n");
+    out.push_str("            .and_then(serde_json::Value::as_str)\n");
+    out.push_str("            .unwrap_or_default()\n");
+    out.push_str("            .to_owned()\n");
+    out.push_str("    };\n");
+    out.push_str("    let mut lines = vec![format!(\n");
+    out.push_str("        \"{} — {} {}\",\n");
+    out.push_str("        text(\"name\"),\n");
+    out.push_str("        text(\"method\"),\n");
+    out.push_str("        text(\"path\")\n");
+    out.push_str("    )];\n");
+    out.push_str("    let description = text(\"description\");\n");
+    out.push_str("    if !description.is_empty() {\n");
+    out.push_str("        lines.push(format!(\"  {description}\"));\n");
+    out.push_str("    }\n");
+    out.push_str("    let read = operation\n");
+    out.push_str("        .get(\"read\")\n");
+    out.push_str("        .and_then(serde_json::Value::as_bool)\n");
+    out.push_str("        .unwrap_or(false);\n");
+    out.push_str("    let surfaces = operation\n");
+    out.push_str("        .get(\"surfaces\")\n");
+    out.push_str("        .and_then(serde_json::Value::as_array)\n");
+    out.push_str("        .map_or_else(String::new, |items| {\n");
+    out.push_str("            items\n");
+    out.push_str("                .iter()\n");
+    out.push_str("                .filter_map(serde_json::Value::as_str)\n");
+    out.push_str("                .collect::<Vec<_>>()\n");
+    out.push_str("                .join(\", \")\n");
+    out.push_str("        });\n");
+    out.push_str("    lines.push(format!(\n");
+    out.push_str("        \"  read: {read}; output: {}; delivery: {}; surfaces: {surfaces}\",\n");
+    out.push_str("        text(\"output_type\"),\n");
+    out.push_str("        text(\"delivery\")\n");
+    out.push_str("    ));\n");
+    out.push_str("    let parameters: &[serde_json::Value] = operation\n");
+    out.push_str("        .get(\"parameters\")\n");
+    out.push_str("        .and_then(serde_json::Value::as_array)\n");
+    out.push_str("        .map_or(&[], Vec::as_slice);\n");
+    out.push_str("    if parameters.is_empty() {\n");
+    out.push_str("        lines.push(\"  inputs: none\".to_owned());\n");
+    out.push_str("    } else {\n");
+    out.push_str("        lines.push(\"  inputs:\".to_owned());\n");
+    out.push_str("        for parameter in parameters {\n");
+    out.push_str("            let field = |key: &str| {\n");
+    out.push_str("                parameter\n");
+    out.push_str("                    .get(key)\n");
+    out.push_str("                    .and_then(serde_json::Value::as_str)\n");
+    out.push_str("                    .unwrap_or_default()\n");
+    out.push_str("                    .to_owned()\n");
+    out.push_str("            };\n");
+    out.push_str("            let required = parameter\n");
+    out.push_str("                .get(\"required\")\n");
+    out.push_str("                .and_then(serde_json::Value::as_bool)\n");
+    out.push_str("                .unwrap_or(false);\n");
+    out.push_str("            lines.push(format!(\n");
+    out.push_str("                \"    - {} ({}, {}, {}): {}\",\n");
+    out.push_str("                field(\"name\"),\n");
+    out.push_str("                field(\"location\"),\n");
+    out.push_str("                if required { \"required\" } else { \"optional\" },\n");
+    out.push_str("                field(\"type\"),\n");
+    out.push_str("                field(\"description\")\n");
+    out.push_str("            ));\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    lines.join(\"\\n\")\n");
+    out.push_str("}\n\n");
 }
 
 /// Emit one clap field for a generated CLI args struct.
@@ -456,7 +729,10 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
     let unary_ops: Vec<&Operation> = http_operations(definition)
         .filter(|operation| !operation.is_sse())
         .collect();
-    let plan = HttpImportPlan::analyze(&unary_ops);
+    let mut plan = HttpImportPlan::analyze(&unary_ops);
+    if config.describe.http_path.is_some() {
+        plan.get = true;
+    }
     let mut extractors = vec!["State"];
     if plan.path {
         extractors.push("Path");
@@ -487,6 +763,9 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
         out.push_str("use axum::http::HeaderMap;\n");
     }
     out.push_str("use serde_json::Value;\n\n");
+    if config.describe.http_path.is_some() {
+        push_http_describe_surface(&mut out);
+    }
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
     out.push_str("pub struct GeneratedRoute {\n");
     out.push_str("    pub name: &'static str,\n");
@@ -502,17 +781,7 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
     if plan.raw {
         push_raw_input_struct(&mut out);
     }
-    out.push_str("pub const GENERATED_ROUTES: &[GeneratedRoute] = &[\n");
-    for operation in http_operations(definition).filter(|o| !o.is_sse()) {
-        out.push_str("    GeneratedRoute { name: ");
-        out.push_str(&rust_string_literal(&operation.name));
-        out.push_str(", method: ");
-        out.push_str(&rust_string_literal(operation.method.as_str()));
-        out.push_str(", path: ");
-        out.push_str(&rust_string_literal(&operation.path));
-        out.push_str(" },\n");
-    }
-    out.push_str("];\n\n");
+    push_generated_routes(&mut out, definition);
     push_fmt!(
         out,
         "pub fn generated_router() -> Router<{}> {{\n",
@@ -530,6 +799,11 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
         out.push_str(&operation.name);
         out.push_str("))\n");
     }
+    if let Some(path) = &config.describe.http_path {
+        out.push_str("        .route(");
+        out.push_str(&rust_string_literal(path));
+        out.push_str(", get(describe_contract))\n");
+    }
     out.push_str("}\n\n");
 
     out.push_str(&generate_sse_surface(definition, config));
@@ -546,6 +820,40 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
     }
 
     out
+}
+
+/// Emit the generated static route table.
+fn push_generated_routes(out: &mut String, definition: &ApiDefinition) {
+    out.push_str("pub const GENERATED_ROUTES: &[GeneratedRoute] = &[\n");
+    for operation in http_operations(definition).filter(|o| !o.is_sse()) {
+        out.push_str("    GeneratedRoute { name: ");
+        out.push_str(&rust_string_literal(&operation.name));
+        out.push_str(", method: ");
+        out.push_str(&rust_string_literal(operation.method.as_str()));
+        out.push_str(", path: ");
+        out.push_str(&rust_string_literal(&operation.path));
+        out.push_str(" },\n");
+    }
+    out.push_str("];\n\n");
+}
+
+/// Emit the contract constant and read-only route handler served by the
+/// opt-in HTTP `describe` surface.
+fn push_http_describe_surface(out: &mut String) {
+    out.push_str("/// The generated contract document, committed beside this module as\n");
+    out.push_str("/// `generated/contract.json` and served at the configured path.\n");
+    out.push_str("pub const GENERATED_CONTRACT_JSON: &str = include_str!(\"contract.json\");\n\n");
+    out.push_str("/// Read-only contract route: serves the generated contract document\n");
+    out.push_str("/// without state, provider, config or repository access.\n");
+    out.push_str("async fn describe_contract() -> Response {\n");
+    out.push_str("    Response::builder()\n");
+    out.push_str("        .status(200)\n");
+    out.push_str("        .header(axum::http::header::CONTENT_TYPE, \"application/json\")\n");
+    out.push_str("        .body(axum::body::Body::from(GENERATED_CONTRACT_JSON))\n");
+    out.push_str(
+        "        .expect(\"generated contract response uses a static valid Content-Type\")\n",
+    );
+    out.push_str("}\n\n");
 }
 
 /// Emit one unary axum handler for a non-streaming HTTP operation.
@@ -1039,6 +1347,94 @@ fn generate_mcp(definition: &ApiDefinition) -> String {
     let mut out = serde_json::to_string_pretty(&value).expect("serializing MCP JSON cannot fail");
     out.push('\n');
     out
+}
+
+// ── Contract document surface ──────────────────────────────────────────────
+
+/// Generate the contract document shared by the opt-in `describe` surfaces.
+///
+/// One object per operation in stable order (operation name, then parameter
+/// name). `surfaces` reports the declared allowlist verbatim when present,
+/// otherwise the effective generated surfaces. `output_type` is a declared
+/// name only — no schema is inferred from it.
+fn generate_contract(definition: &ApiDefinition) -> String {
+    let mut operations: Vec<&Operation> = definition.operations.iter().collect();
+    operations.sort_by(|left, right| left.name.cmp(&right.name));
+    let operations: Vec<Value> = operations
+        .into_iter()
+        .map(|operation| {
+            let mut parameters: Vec<&Parameter> = operation.parameters.iter().collect();
+            parameters.sort_by(|left, right| left.name.cmp(&right.name));
+            let parameters: Vec<Value> = parameters
+                .into_iter()
+                .map(|parameter| {
+                    let mut value = json!({
+                        "name": parameter.name,
+                        "description": parameter.description,
+                        "type": parameter.ty,
+                        "required": parameter.required,
+                        "location": parameter.location,
+                    });
+                    if let (Some(schema), Some(object)) = (&parameter.schema, value.as_object_mut())
+                    {
+                        object.insert("schema".to_owned(), schema.clone());
+                    }
+                    value
+                })
+                .collect();
+            json!({
+                "name": operation.name,
+                "description": operation.description,
+                "method": operation.method.as_str(),
+                "path": operation.path,
+                "read": operation.read,
+                "output_type": operation.output_type,
+                "parameters": parameters,
+                "delivery": operation.delivery,
+                "surfaces": contract_surfaces(operation),
+                "cli_command": operation.cli_command,
+                "http_error_responses": operation.http_error_responses,
+            })
+        })
+        .collect();
+    let mut out = serde_json::to_string_pretty(&json!({ "operations": operations }))
+        .expect("serializing the contract document cannot fail");
+    out.push('\n');
+    out
+}
+
+/// Contract surface names: the declared allowlist verbatim when present,
+/// otherwise the effective generated surfaces in canonical order.
+fn contract_surfaces(operation: &Operation) -> Vec<&'static str> {
+    if let Some(surfaces) = &operation.surfaces {
+        return surfaces
+            .iter()
+            .map(|surface| surface_name(*surface))
+            .collect();
+    }
+    let mut effective = Vec::new();
+    if operation.generates_http() {
+        effective.push("http");
+    }
+    if operation.generates_cli() {
+        effective.push("cli");
+    }
+    if operation.generates_mcp() && !operation.is_sse() {
+        effective.push("mcp");
+    }
+    if operation.generates_ts_client() {
+        effective.push("ts_client");
+    }
+    effective
+}
+
+const fn surface_name(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Http => "http",
+        Surface::Cli => "cli",
+        Surface::Mcp => "mcp",
+        Surface::TsClient => "ts_client",
+    }
 }
 
 // ── TypeScript client surface ──────────────────────────────────────────────
