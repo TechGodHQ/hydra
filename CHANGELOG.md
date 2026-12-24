@@ -11,16 +11,45 @@ immutable signed tag. Consumers pin git tags, not registry versions.
 See [`docs/consumer-compatibility.md`](docs/consumer-compatibility.md) for the
 per-repository consumer and `Operation`/`GenerateConfig` literal inventory.
 
-## Unreleased
+## v0.4.2 — unreleased (prepared, not authorized)
 
-Changes merged to `main` after the `v0.4.0` release target
-(`add5eb52d5629ad6061b383c3c35caeb65208524`):
+Changes merged to `main` after the `v0.4.1` release target
+(`6e9f88371221836c3a0c581a95b6dca9ec17e5f9`). The `0.4.2` label is preparation
+only: no `v0.4.2` tag, GitHub release or consumer pin exists, and none is
+authorized by this section.
+
+- #39 HYDRA-40 — `d69d2582a659547634040a2320d106f85b6b25ee`,
+  `examples/ts-client` TypeScript devDependency 5.9.2 → 7.1.2 with a Node 22
+  re-resolved `package-lock.json`; the strict `tsconfig.json` is unchanged.
+- #40 HYDRA-41 — `d644b00c1ec5f995a8ea081ff69e43a04792c5bf`, opt-in generated
+  `describe` contract surfaces: a generated CLI `describe` subcommand and a
+  read-only GET contract route read from one committed
+  `generated/contract.json`; artifacts remain byte-identical when neither
+  surface is set.
+
+## v0.4.1 — 2026-12-17
+
+Released 2026-12-17T17:05:29Z UTC as [Hydra v0.4.1](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.1)
+(public, non-draft, non-prerelease). Signed annotated tag object
+`29cce087bff713cf3d1247e9901aba0025e28ec5` peels to the exact release target
+`6e9f88371221836c3a0c581a95b6dca9ec17e5f9` (`#38`); all six workspace packages
+report `0.4.1` at that target. Not published to crates.io or npm.
+
+### Added
 
 - #35 HYDRA-36 — `d90aaa7c214745f69690e8ab5e172367a44070f7`, `hydra-mcp-stdio`
   answers non-empty invalid JSON with JSON-RPC `-32700` (`id: null`), answers MCP
   `ping` with `{}`, keeps notifications unanswered, and carries in-crate unit
   tests for initialize, tools/list, tools/call success and error, unknown method,
   notification, malformed JSON and ping.
+- #37 HYDRA-28 — `bb81f5b897bd1ef4f5703299609a4c406218f7ba`, explicit
+  `ts_client` SSE opt-in generating a zero-runtime-dependency streaming client;
+  SSE stays out of the default client and out of MCP/`raw_request`.
+- #36 HYDRA-31 — `4ba134bd07f2f48971182790c5b848a681ecc88c`, this changelog and
+  the consumer compatibility inventory.
+
+### Changed
+
 - #34 HYDRA-37 — `6d1322c91466032d55e80fb20d7b28a3e5d2539e`, six rule-specific
   tests in `crates/hydra-core/tests/validate.rs`, each asserting that rule's own
   diagnostic text plus a passing control.
@@ -28,13 +57,8 @@ Changes merged to `main` after the `v0.4.0` release target
   build/test/clippy with `--locked` and adds a `Dependency Audit` job
   (`cargo audit --deny yanked`); `Cargo.lock` moves `serde_json` 1.0.151 →
   1.0.157, clearing RUSTSEC-2026-0649/0650/0659.
-- Documentation (HYDRA-31, unmerged at the time of writing) — adds this
-  changelog and the consumer compatibility matrix.
-
-Proposed next version, **not a decision and not authorized**: a `0.4.1` patch is
-PROPOSED because the post-release changes are CI/test hardening plus one
-protocol-error/`ping` behavior fix in `hydra-mcp-stdio`. Any tag or publication
-remains separately authorized work.
+- #38 HYDRA-39 — `6e9f88371221836c3a0c581a95b6dca9ec17e5f9`, `0.4.1` workspace
+  metadata preparation; this commit is the release target.
 
 ## v0.4.0 — 2026-12-16
 
