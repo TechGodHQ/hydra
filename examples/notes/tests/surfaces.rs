@@ -458,3 +458,100 @@ async fn generated_cli_and_mcp_expose_the_batch_contract() {
         json!(["replay_key", "batch_hash", "events"])
     );
 }
+
+// ── undeclared inputs (HYDRA-42) ──────────────────────────────────────────
+
+async fn assert_undeclared(
+    res: axum::response::Response,
+    operation: &str,
+    location: &str,
+    key: &str,
+    declared: Value,
+) {
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(res).await;
+    assert_eq!(body["error"], json!("undeclared input"));
+    assert_eq!(body["operation"], json!(operation));
+    assert_eq!(body["location"], json!(location));
+    assert_eq!(body["key"], json!(key));
+    assert_eq!(body["declared"], declared);
+}
+
+#[tokio::test]
+async fn undeclared_query_keys_are_rejected_by_name_on_every_http_shape() {
+    let state = AppState::with_fixtures();
+    let cases = [
+        ("/notes?limit=1&bogus=1", "list_notes", json!(["limit"])),
+        ("/notes/n1?bogus=1", "get_note", json!([])),
+        ("/stats?bogus=1", "note_stats", json!([])),
+        ("/events/stream?bogus=1", "subscribe_events", json!([])),
+    ];
+    for (path, operation, declared) in cases {
+        let res = http(&state, Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_undeclared(res, operation, "query", "bogus", declared).await;
+    }
+    let res = http(
+        &state,
+        Request::post("/hooks/echo?bogus=1")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_undeclared(res, "echo_raw", "query", "bogus", json!([])).await;
+}
+
+#[tokio::test]
+async fn undeclared_body_key_is_rejected_and_write_does_not_run() {
+    let state = AppState::with_fixtures();
+    let res = http(
+        &state,
+        Request::post("/notes")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_string(&json!({"title": "t", "body": "b", "bogus": true})).unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_undeclared(
+        res,
+        "create_note",
+        "body",
+        "bogus",
+        json!(["title", "body"]),
+    )
+    .await;
+    let res = http(&state, Request::get("/stats").body(Body::empty()).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["count"], json!(2));
+}
+
+#[tokio::test]
+async fn declared_inputs_still_work_on_http_and_streaming_bindings() {
+    let state = AppState::with_fixtures();
+    let res = http(
+        &state,
+        Request::get("/notes?limit=1").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await.as_array().unwrap().len(), 1);
+
+    let res = http(
+        &state,
+        Request::get("/events/stream").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = http(
+        &state,
+        Request::post("/hooks/echo")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}

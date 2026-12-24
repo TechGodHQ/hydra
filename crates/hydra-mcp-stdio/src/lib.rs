@@ -13,7 +13,7 @@
 //!
 //! Extracted from iris-mcp's transport layer for reuse across hydra projects.
 
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -140,6 +140,17 @@ where
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Some(allowed) = tool_argument_restriction(tools, name)
+                && let Some(key) = arguments
+                    .as_object()
+                    .and_then(|arguments| arguments.keys().find(|key| !allowed.contains(*key)))
+            {
+                return Some(error_response(
+                    &id,
+                    -32602,
+                    &undeclared_argument_message(name, key, &allowed),
+                ));
+            }
             match dispatch(name.to_string(), arguments).await {
                 Ok(value) => json!({
                     "content": [{ "type": "text", "text": value.to_string() }],
@@ -173,6 +184,40 @@ fn normalize_tools(tools: Value) -> Value {
         Value::Object(ref map) => map.get("tools").cloned().unwrap_or_else(|| json!([])),
         _ => json!([]),
     }
+}
+
+/// Declared argument names for one tool, present only when the tool's
+/// `inputSchema` sets `additionalProperties: false`.
+fn tool_argument_restriction(tools: &Value, name: &str) -> Option<BTreeSet<String>> {
+    let tools = tools.as_array()?;
+    let tool = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))?;
+    let schema = tool.get("inputSchema")?;
+    if schema.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    Some(
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|properties| properties.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// Build the rejection message naming the tool, the undeclared argument and
+/// the declared argument names.
+fn undeclared_argument_message(tool: &str, key: &str, allowed: &BTreeSet<String>) -> String {
+    if allowed.is_empty() {
+        return format!("tool `{tool}` does not declare argument `{key}`; declared: (none)");
+    }
+    let declared = allowed
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("tool `{tool}` does not declare argument `{key}`; declared: {declared}")
 }
 
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
@@ -320,5 +365,62 @@ mod tests {
             .expect("ping must answer");
         assert_eq!(response["id"], json!(7));
         assert_eq!(response["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn undeclared_arguments_are_rejected_before_dispatch() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatch_calls = Arc::clone(&calls);
+        let dispatch = move |_name: String, arguments: Value| {
+            let calls = Arc::clone(&dispatch_calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(arguments)
+            }
+        };
+        let tools = json!([{
+            "name": "strict",
+            "description": "fixture tool",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer"}},
+                "additionalProperties": false
+            }
+        }]);
+        let server_info = server_info();
+
+        let accepted = handle_line(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"strict","arguments":{"limit":1}}}"#,
+            &tools,
+            &server_info,
+            &dispatch,
+        )
+        .await
+        .expect("accepted call answers");
+        assert!(accepted.get("error").is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let rejected = handle_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"strict","arguments":{"limit":1,"bogus":true}}}"#,
+            &tools,
+            &server_info,
+            &dispatch,
+        )
+        .await
+        .expect("rejected call answers");
+        assert_eq!(rejected["error"]["code"], json!(-32602));
+        let message = rejected["error"]["message"].as_str().expect("message");
+        assert!(message.contains("strict") && message.contains("bogus"));
+        assert!(message.contains("limit"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "rejection must not dispatch"
+        );
     }
 }

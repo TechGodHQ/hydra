@@ -63,6 +63,85 @@ pub const GENERATED_ROUTES: &[GeneratedRoute] = &[
     GeneratedRoute { name: "ingest_batch", method: "POST", path: "/ingest/batches" },
 ];
 
+/// Declared input names for one generated operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedInputNames {
+    pub name: &'static str,
+    pub path: &'static [&'static str],
+    pub query: &'static [&'static str],
+    pub body: &'static [&'static str],
+}
+
+/// Every generated HTTP operation and the inputs it declares.
+pub const GENERATED_INPUT_NAMES: &[GeneratedInputNames] = &[
+    GeneratedInputNames { name: "list_notes", path: &[], query: &["limit"], body: &[] },
+    GeneratedInputNames { name: "get_note", path: &["note_id"], query: &[], body: &[] },
+    GeneratedInputNames { name: "create_note", path: &[], query: &[], body: &["title", "body"] },
+    GeneratedInputNames { name: "delete_note", path: &["note_id"], query: &[], body: &[] },
+    GeneratedInputNames { name: "note_stats", path: &[], query: &[], body: &[] },
+    GeneratedInputNames { name: "echo_raw", path: &[], query: &[], body: &[] },
+    GeneratedInputNames { name: "annotate_note", path: &["note_id"], query: &[], body: &["body", "attachments"] },
+    GeneratedInputNames { name: "ingest_batch", path: &[], query: &[], body: &["replay_key", "batch_hash", "events"] },
+    GeneratedInputNames { name: "subscribe_events", path: &[], query: &[], body: &[] },
+];
+
+/// Look up the declared input names for one operation.
+#[must_use]
+pub fn declared_input_names(operation: &str) -> Option<GeneratedInputNames> {
+    GENERATED_INPUT_NAMES
+        .iter()
+        .copied()
+        .find(|names| names.name == operation)
+}
+
+fn undeclared_input_response(
+    names: &GeneratedInputNames,
+    location: &str,
+    key: &str,
+) -> Response {
+    let declared = match location {
+        "query" => names.query,
+        _ => names.body,
+    };
+    let body = serde_json::json!({
+        "error": "undeclared input",
+        "operation": names.name,
+        "location": location,
+        "key": key,
+        "declared": declared,
+    });
+    Response::builder()
+        .status(400)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("generated undeclared-input response is valid")
+}
+
+/// Reject the first undeclared query key with a 400 naming the
+/// operation, the key and the declared names.
+pub fn reject_undeclared_query(
+    names: &GeneratedInputNames,
+    query: &BTreeMap<String, String>,
+) -> Option<Response> {
+    query
+        .keys()
+        .find(|key| !names.query.contains(&key.as_str()))
+        .map(|key| undeclared_input_response(names, "query", key))
+}
+
+/// Reject the first undeclared top-level body key with a 400 naming
+/// the operation, the key and the declared names.
+pub fn reject_undeclared_body(
+    names: &GeneratedInputNames,
+    body: &Value,
+) -> Option<Response> {
+    let object = body.as_object()?;
+    object
+        .keys()
+        .find(|key| !names.body.contains(&key.as_str()))
+        .map(|key| undeclared_input_response(names, "body", key))
+}
+
 pub fn generated_router() -> Router<crate::AppState> {
     Router::new()
         .route("/notes", get(list_notes))
@@ -100,6 +179,10 @@ async fn list_notes(
     State(state): State<crate::AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("list_notes").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "list_notes",
@@ -115,13 +198,18 @@ async fn list_notes(
 async fn get_note(
     State(state): State<crate::AppState>,
     Path(path): Path<BTreeMap<String, String>>,
+    Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("get_note").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "get_note",
         GeneratedOperationInput {
             path,
-            query: BTreeMap::new(),
+            query,
             body: Value::Null,
         },
     )
@@ -130,14 +218,22 @@ async fn get_note(
 
 async fn create_note(
     State(state): State<crate::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let input_names = declared_input_names("create_note").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    if let Some(response) = reject_undeclared_body(&input_names, &body) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "create_note",
         GeneratedOperationInput {
             path: BTreeMap::new(),
-            query: BTreeMap::new(),
+            query,
             body,
         },
     )
@@ -147,13 +243,18 @@ async fn create_note(
 async fn delete_note(
     State(state): State<crate::AppState>,
     Path(path): Path<BTreeMap<String, String>>,
+    Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("delete_note").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "delete_note",
         GeneratedOperationInput {
             path,
-            query: BTreeMap::new(),
+            query,
             body: Value::Null,
         },
     )
@@ -162,13 +263,18 @@ async fn delete_note(
 
 async fn note_stats(
     State(state): State<crate::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("note_stats").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "note_stats",
         GeneratedOperationInput {
             path: BTreeMap::new(),
-            query: BTreeMap::new(),
+            query,
             body: Value::Null,
         },
     )
@@ -177,9 +283,14 @@ async fn note_stats(
 
 async fn echo_raw(
     State(state): State<crate::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
+    let input_names = declared_input_names("echo_raw").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     let headers: BTreeMap<String, String> = headers
         .iter()
         .filter_map(|(name, value)| {
@@ -194,7 +305,7 @@ async fn echo_raw(
         "echo_raw",
         GeneratedRawOperationInput {
             path: BTreeMap::new(),
-            query: BTreeMap::new(),
+            query,
             headers,
             raw_body: raw_body.to_vec(),
         },
@@ -205,14 +316,22 @@ async fn echo_raw(
 async fn annotate_note(
     State(state): State<crate::AppState>,
     Path(path): Path<BTreeMap<String, String>>,
+    Query(query): Query<BTreeMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let input_names = declared_input_names("annotate_note").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    if let Some(response) = reject_undeclared_body(&input_names, &body) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "annotate_note",
         GeneratedOperationInput {
             path,
-            query: BTreeMap::new(),
+            query,
             body,
         },
     )
@@ -221,14 +340,22 @@ async fn annotate_note(
 
 async fn ingest_batch(
     State(state): State<crate::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let input_names = declared_input_names("ingest_batch").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    if let Some(response) = reject_undeclared_body(&input_names, &body) {
+        return response;
+    }
     crate::execute_operation_http(
         &state,
         "ingest_batch",
         GeneratedOperationInput {
             path: BTreeMap::new(),
-            query: BTreeMap::new(),
+            query,
             body,
         },
     )
