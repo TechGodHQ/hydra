@@ -128,6 +128,6 @@ fn describe_cli_prints_one_operation_and_rejects_unknown_names() {
         .output()
         .expect("run notes-cli describe unknown");
     assert!(!unknown.status.success());
-    assert!(unknown.stdout.is_empty());
+    assert_eq!(unknown.stdout.len(), 0);
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown operation: does_not_exist"));
 }
