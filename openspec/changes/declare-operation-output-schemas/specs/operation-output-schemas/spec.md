@@ -100,7 +100,8 @@ operation.
 #### Scenario: identifier collision is rejected
 
 - **WHEN** a model name collides with `JsonValue`, `ClientOptions`,
-  `ApiError`, the configured client class name, or a generated
+  `ApiError`, the configured client class name, `SseFrame` or `SseStream`
+  when the definition contains an SSE operation, or a generated
   `<Operation>Params`, `<Operation>Result` or `<Operation>Event` identifier
 - **THEN** generation SHALL fail before writing a TypeScript client that
   would not compile.

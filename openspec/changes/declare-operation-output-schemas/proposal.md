@@ -3,7 +3,7 @@
 ## Why
 
 Hydra's operation definition carries `output_type` as free text: a Rust-ish
-label such as `Vec(Thread)`, `RetainedPage(Thread)`, `Value` or `()`. Nothing
+label such as `Vec<Thread>`, `RetainedPage<Thread>`, `Value` or `()`. Nothing
 checks that the named type exists, and no surface can report a response's
 fields from the definition alone:
 

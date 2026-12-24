@@ -2,8 +2,10 @@
 
 ## Context
 
-At `caa22f2` (source unchanged from the ticket's `d69d258` premises apart from
-release metadata):
+At `caa22f2` (the ticket's `d69d258` premises plus HYDRA-41 `d644b00`,
+"generate opt-in describe contract surfaces" — the source of the
+`examples/notes/generated/contract.json` this design cites, which does not
+exist at `d69d258` — and HYDRA-44's release-metadata preparation):
 
 - `crates/hydra-core/src/lib.rs:78` declares `pub output_type: String` — free
   text with no referent check.
@@ -39,8 +41,10 @@ Add two optional fields to the definition model:
 2. A per-operation `output_schema:` naming exactly one model in that map.
 
 `output_schema` is authoritative for response shape. `output_type` remains
-the human-readable label and is never parsed for generation. Both fields
-default to absent, so every existing definition deserializes and regenerates
+the human-readable label and is never parsed to derive a response schema; the
+existing TypeScript alias resolution of `output_type` (which maps a named
+type to its opaque or declared alias) is unchanged. Both fields default to
+absent, so every existing definition deserializes and regenerates
 byte-identically.
 
 ```yaml
@@ -82,9 +86,10 @@ operations:
 Model names are `snake_case`-free PascalCase identifiers matching
 `[A-Z][A-Za-z0-9_]*`. They occupy the generated TypeScript type namespace and
 must not collide with generated identifiers (`JsonValue`, `ClientOptions`,
-`ApiError`, the client class name, or any `<Operation>Params`,
-`<Operation>Result`, `<Operation>Event` name). Collisions are rejected at
-generation time, never renamed silently.
+`ApiError`, the client class name, `SseFrame` and `SseStream` when any SSE
+operation is present, or any `<Operation>Params`, `<Operation>Result`,
+`<Operation>Event` name). Collisions are rejected at generation time, never
+renamed silently.
 
 Model names are not inferred from `output_type`, and one model may be reused
 by any number of operations.
@@ -476,6 +481,8 @@ not appear in MCP at all.
 ### TypeScript excerpt
 
 ```ts
+export type AttachmentContentStatus = "complete" | "reference_only" | "mixed" | "not_applicable";
+
 export interface Contact {
   id: string;
   source: string;
@@ -486,28 +493,7 @@ export interface Contact {
   metadata: JsonValue;
 }
 
-export interface Thread {
-  id: string;
-  source: string;
-  provider_instance?: string;
-  source_id: string;
-  title: string | null;
-  participants: Contact[];
-  last_message_at: string;
-  unread_count: number | null;
-  metadata: JsonValue;
-}
-
-export type ThreadList = Thread[];
-
 export type CoverageStatus = "complete" | "partial" | "not_acquired";
-export type AttachmentContentStatus = "complete" | "reference_only" | "mixed" | "not_applicable";
-
-export interface SnapshotMetadata {
-  schema_version: string;
-  commit_generation: number;
-  captured_at: string;
-}
 
 export interface CoverageSummary {
   status: CoverageStatus;
@@ -524,6 +510,26 @@ export interface RetainedPageThread {
   snapshot: SnapshotMetadata;
   coverage: CoverageSummary;
 }
+
+export interface SnapshotMetadata {
+  schema_version: string;
+  commit_generation: number;
+  captured_at: string;
+}
+
+export interface Thread {
+  id: string;
+  source: string;
+  provider_instance?: string;
+  source_id: string;
+  title: string | null;
+  participants: Contact[];
+  last_message_at: string;
+  unread_count: number | null;
+  metadata: JsonValue;
+}
+
+export type ThreadList = Thread[];
 
 /** Result type declared as `Vec<Thread>` with schema `ThreadList`. */
 export type ListThreadsResult = ThreadList;
@@ -543,7 +549,10 @@ that alias at its boundary.
 fn declared_output_schema_matches_serialized_thread() {
     let contract: serde_json::Value =
         serde_json::from_str(include_str!("../generated/contract.json")).unwrap();
-    let validator = build_validator(&contract["models"]["Thread"]);
+    // The whole contract is the schema document; Thread is selected by pointer,
+    // so `#/models/Contact` and other references resolve against the contract
+    // root instead of a detached model value.
+    let validator = build_validator(&contract, "/models/Thread");
     let thread = Thread { /* real Iris Thread value */ };
     validator
         .validate(&serde_json::to_value(&thread).unwrap())
