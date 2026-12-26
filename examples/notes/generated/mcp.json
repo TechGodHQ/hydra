@@ -105,7 +105,55 @@
         "required": [],
         "type": "object"
       },
-      "name": "note_stats"
+      "name": "note_stats",
+      "outputSchema": {
+        "$defs": {
+          "Stats": {
+            "additionalProperties": false,
+            "properties": {
+              "cache_hit": {
+                "type": "boolean"
+              },
+              "chars": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_compacted_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "metadata": {},
+              "status": {
+                "$ref": "#/$defs/StatsStatus"
+              }
+            },
+            "required": [
+              "count",
+              "chars",
+              "status",
+              "last_compacted_at",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "StatsStatus": {
+            "enum": [
+              "ready",
+              "empty"
+            ],
+            "type": "string"
+          }
+        },
+        "$ref": "#/$defs/Stats",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "Append an annotation to a note, optionally carrying attachments.",

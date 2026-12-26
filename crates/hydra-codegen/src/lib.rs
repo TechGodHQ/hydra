@@ -5,12 +5,13 @@
 //! parameter locations, and surface allowlists, and every surface emits from
 //! that single declaration.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result};
 use hydra_core::{
-    ApiDefinition, Delivery, HttpErrorResponse, HttpMethod, Operation, Parameter,
+    ApiDefinition, Delivery, HttpErrorResponse, HttpMethod, ModelSchema, Operation, Parameter,
     ParameterLocation, Surface,
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,9 @@ macro_rules! push_fmt {
 /// carries no project-specific values; the exact contract is documented in
 /// the generated module and the Hydra README.
 const SSE_TS_RUNTIME: &str = include_str!("sse_runtime.ts");
+
+/// Draft advertised by self-contained MCP `outputSchema` values.
+const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 /// Opt-in configuration for the generated `describe` contract surface.
 ///
@@ -1412,7 +1416,7 @@ fn generate_mcp(definition: &ApiDefinition) -> String {
                 };
                 properties.insert(parameter.name.clone(), property);
             }
-            json!({
+            let mut tool = json!({
                 "name": operation.name,
                 "description": operation.description,
                 "inputSchema": {
@@ -1421,7 +1425,16 @@ fn generate_mcp(definition: &ApiDefinition) -> String {
                     "required": required,
                     "additionalProperties": false,
                 },
-            })
+            });
+            if let (Some(schema_name), Some(object)) =
+                (&operation.output_schema, tool.as_object_mut())
+            {
+                object.insert(
+                    "outputSchema".to_owned(),
+                    mcp_output_schema(&definition.models, schema_name),
+                );
+            }
+            tool
         })
         .collect();
 
@@ -1454,6 +1467,177 @@ fn generate_mcp(definition: &ApiDefinition) -> String {
     let mut out = serde_json::to_string_pretty(&value).expect("serializing MCP JSON cannot fail");
     out.push('\n');
     out
+}
+
+// ── Declared response models ───────────────────────────────────────────────
+
+/// Normalize every declared model once, recursively closing object schemas.
+fn normalized_models(definition: &ApiDefinition) -> BTreeMap<String, Value> {
+    definition
+        .models
+        .iter()
+        .map(|(name, schema)| (name.clone(), normalize_model_schema(schema)))
+        .collect()
+}
+
+/// Apply the declared closure rule: an object schema that does not explicitly
+/// set `additionalProperties: true` is emitted with `additionalProperties:
+/// false`. Free-form `{}` stays `{}`.
+fn normalize_model_schema(schema: &Value) -> Value {
+    let Some(object) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut normalized = serde_json::Map::new();
+    for (keyword, value) in object {
+        let value = match keyword.as_str() {
+            "properties" => value.as_object().map_or_else(
+                || value.clone(),
+                |properties| {
+                    Value::Object(
+                        properties
+                            .iter()
+                            .map(|(name, schema)| (name.clone(), normalize_model_schema(schema)))
+                            .collect(),
+                    )
+                },
+            ),
+            "items" => normalize_model_schema(value),
+            _ => value.clone(),
+        };
+        normalized.insert(keyword.clone(), value);
+    }
+    let object_schema = normalized
+        .get("type")
+        .is_some_and(|types| schema_type_includes(types, "object"))
+        || normalized.contains_key("properties");
+    if object_schema && !normalized.contains_key("additionalProperties") {
+        normalized.insert("additionalProperties".to_owned(), Value::Bool(false));
+    }
+    Value::Object(normalized)
+}
+
+fn schema_type_includes(types: &Value, kind: &str) -> bool {
+    match types {
+        Value::String(value) => value == kind,
+        Value::Array(values) => values.iter().any(|value| value.as_str() == Some(kind)),
+        _ => false,
+    }
+}
+
+/// Return the model name from an exact `#/models/<Name>` reference.
+fn model_ref_target(reference: &str) -> Option<&str> {
+    reference.strip_prefix("#/models/")
+}
+
+/// Collect every `#/models/<Name>` reference in a schema subtree.
+fn collect_model_refs(schema: &Value, refs: &mut BTreeSet<String>) {
+    match schema {
+        Value::Object(object) => {
+            if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+                && let Some(target) = model_ref_target(reference)
+            {
+                refs.insert(target.to_owned());
+            }
+            for (keyword, value) in object {
+                if keyword == "$ref" {
+                    continue;
+                }
+                collect_model_refs(value, refs);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect_model_refs(value, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Transitive closure of declared models reachable from `roots`.
+fn model_closure(
+    models: &BTreeMap<String, ModelSchema>,
+    roots: impl IntoIterator<Item = String>,
+) -> BTreeSet<String> {
+    let mut closure = BTreeSet::new();
+    let mut pending: Vec<String> = roots.into_iter().collect();
+    while let Some(name) = pending.pop() {
+        if !closure.insert(name.clone()) {
+            continue;
+        }
+        let Some(schema) = models.get(&name) else {
+            continue;
+        };
+        let mut refs = BTreeSet::new();
+        collect_model_refs(schema, &mut refs);
+        pending.extend(refs);
+    }
+    closure
+}
+
+/// Rewrite `#/models/<Name>` references to `#/$defs/<Name>`.
+fn rewrite_model_refs(schema: &Value) -> Value {
+    match schema {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(keyword, value)| {
+                    if keyword == "$ref"
+                        && let Some(reference) = value.as_str()
+                        && let Some(target) = model_ref_target(reference)
+                    {
+                        return (keyword.clone(), Value::String(format!("#/$defs/{target}")));
+                    }
+                    (keyword.clone(), rewrite_model_refs(value))
+                })
+                .collect(),
+        ),
+        Value::Array(values) => Value::Array(values.iter().map(rewrite_model_refs).collect()),
+        _ => schema.clone(),
+    }
+}
+
+/// Build the self-contained draft 2020-12 `outputSchema` for one tool.
+///
+/// A model with no references is emitted inline. A model whose closure spans
+/// more than one declared model is emitted as a root `$ref` plus sorted
+/// `$defs`, with every reference rewritten into the definitions namespace.
+fn mcp_output_schema(models: &BTreeMap<String, ModelSchema>, root: &str) -> Value {
+    let closure = model_closure(models, [root.to_owned()]);
+    let normalized: BTreeMap<String, Value> = closure
+        .iter()
+        .filter_map(|name| {
+            models
+                .get(name)
+                .map(|schema| (name.clone(), normalize_model_schema(schema)))
+        })
+        .collect();
+    if closure.len() == 1 {
+        let root_schema = normalized
+            .get(root)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut output = root_schema;
+        output.insert(
+            "$schema".to_owned(),
+            Value::String(JSON_SCHEMA_DRAFT_2020_12.to_owned()),
+        );
+        return Value::Object(output);
+    }
+    let defs: serde_json::Map<String, Value> = closure
+        .iter()
+        .filter_map(|name| {
+            normalized
+                .get(name)
+                .map(|schema| (name.clone(), rewrite_model_refs(schema)))
+        })
+        .collect();
+    json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$ref": format!("#/$defs/{root}"),
+        "$defs": Value::Object(defs),
+    })
 }
 
 // ── Contract document surface ──────────────────────────────────────────────
@@ -1489,7 +1673,7 @@ fn generate_contract(definition: &ApiDefinition) -> String {
                     value
                 })
                 .collect();
-            json!({
+            let mut value = json!({
                 "name": operation.name,
                 "description": operation.description,
                 "method": operation.method.as_str(),
@@ -1501,10 +1685,21 @@ fn generate_contract(definition: &ApiDefinition) -> String {
                 "surfaces": contract_surfaces(operation),
                 "cli_command": operation.cli_command,
                 "http_error_responses": operation.http_error_responses,
-            })
+            });
+            if let (Some(schema), Some(object)) = (&operation.output_schema, value.as_object_mut())
+            {
+                object.insert("output_schema".to_owned(), json!(schema));
+            }
+            value
         })
         .collect();
-    let mut out = serde_json::to_string_pretty(&json!({ "operations": operations }))
+    let mut document = serde_json::Map::new();
+    let models = normalized_models(definition);
+    if !models.is_empty() {
+        document.insert("models".to_owned(), json!(models));
+    }
+    document.insert("operations".to_owned(), json!(operations));
+    let mut out = serde_json::to_string_pretty(&Value::Object(document))
         .expect("serializing the contract document cannot fail");
     out.push('\n');
     out
@@ -1580,10 +1775,11 @@ fn generate_ts_client(definition: &ApiDefinition, config: &GenerateConfig) -> St
     out.push_str("  | JsonValue[]\n");
     out.push_str("  | { [key: string]: JsonValue };\n\n");
 
-    push_ts_named_output_types(
-        &mut out,
-        ts_named_output_types(&operations, &config.ts_client_name),
-    );
+    let declared_models = ts_reachable_models(definition, &operations);
+    push_ts_declared_models(&mut out, &definition.models, &declared_models);
+    let mut opaque_types = ts_named_output_types(&operations, &config.ts_client_name);
+    opaque_types.retain(|name| !declared_models.contains(name));
+    push_ts_named_output_types(&mut out, opaque_types);
 
     out.push_str("/** Construction options for the generated client. */\n");
     out.push_str("export interface ClientOptions {\n");
@@ -1691,6 +1887,211 @@ fn push_ts_open_sse(out: &mut String) {
     out.push_str("  }\n");
 }
 
+/// Declared models reachable from the operations that generate the
+/// TypeScript client, whether through `output_schema` or through an
+/// `output_type` label that names a declared model.
+fn ts_reachable_models(definition: &ApiDefinition, operations: &[&Operation]) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    for operation in operations {
+        if let Some(model) = &operation.output_schema
+            && definition.models.contains_key(model)
+        {
+            roots.insert(model.clone());
+        }
+        if !operation.is_sse() {
+            let mut names = BTreeSet::new();
+            collect_named_output_types(operation.output_type.trim(), &mut names);
+            for name in names {
+                if definition.models.contains_key(&name) {
+                    roots.insert(name);
+                }
+            }
+        }
+    }
+    model_closure(&definition.models, roots)
+}
+
+/// Emit deterministic named declarations for the emitted declared models,
+/// sorted by model name.
+fn push_ts_declared_models(
+    out: &mut String,
+    models: &BTreeMap<String, ModelSchema>,
+    names: &BTreeSet<String>,
+) {
+    for name in names {
+        let Some(schema) = models.get(name) else {
+            continue;
+        };
+        let schema = normalize_model_schema(schema);
+        push_fmt!(out, "/** Declared response model `{name}`. */\n");
+        let nullable = schema
+            .get("type")
+            .is_some_and(|types| schema_type_includes(types, "null"));
+        if schema.get("type").and_then(Value::as_str) == Some("object") && !nullable {
+            push_ts_model_interface(out, name, &schema);
+        } else {
+            push_fmt!(
+                out,
+                "export type {name} = {};\n",
+                ts_model_type(&schema).text
+            );
+        }
+        out.push('\n');
+    }
+}
+
+fn push_ts_model_interface(out: &mut String, name: &str, schema: &Value) {
+    push_fmt!(out, "export interface {name} {{\n");
+    let required = required_properties(schema);
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (property, property_schema) in properties {
+            push_fmt!(
+                out,
+                "  {}{}: {};\n",
+                ts_property_key(property),
+                if required.contains(property.as_str()) {
+                    ""
+                } else {
+                    "?"
+                },
+                ts_model_type(property_schema).text
+            );
+        }
+    }
+    if schema.get("additionalProperties").and_then(Value::as_bool) == Some(true) {
+        let has_properties = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| !properties.is_empty());
+        // A pure open object can index as JsonValue. A mixed open object
+        // cannot: TypeScript interface properties are not all assignable to
+        // JsonValue (nested interfaces and optional `undefined` are not), so
+        // the index signature uses `unknown` and still admits extra keys.
+        out.push_str(if has_properties {
+            "  [key: string]: unknown;\n"
+        } else {
+            "  [key: string]: JsonValue;\n"
+        });
+    }
+    out.push_str("}\n");
+}
+
+fn required_properties(schema: &Value) -> BTreeSet<&str> {
+    schema
+        .as_object()
+        .map_or_else(BTreeSet::new, required_properties_from_object)
+}
+
+fn required_properties_from_object(object: &serde_json::Map<String, Value>) -> BTreeSet<&str> {
+    object
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or_else(BTreeSet::new, |values| {
+            values.iter().filter_map(Value::as_str).collect()
+        })
+}
+
+/// Project one declared-model schema node to a TypeScript type expression.
+fn ts_model_type(schema: &Value) -> TsTypeExpression {
+    let Some(object) = schema.as_object() else {
+        return TsTypeExpression::primary("JsonValue".to_owned());
+    };
+    if object.is_empty() {
+        return TsTypeExpression::primary("JsonValue".to_owned());
+    }
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        return model_ref_target(reference).map_or_else(
+            || TsTypeExpression::primary("JsonValue".to_owned()),
+            |target| TsTypeExpression::primary(target.to_owned()),
+        );
+    }
+    if let Some(values) = object.get("enum").and_then(Value::as_array) {
+        return join_ts_types(
+            values
+                .iter()
+                .map(|value| TsTypeExpression::primary(ts_json_literal(value))),
+            TsTypePrecedence::Union,
+            " | ",
+        );
+    }
+    let nullable = object
+        .get("type")
+        .is_some_and(|types| schema_type_includes(types, "null"));
+    let base = match object.get("type") {
+        Some(Value::String(kind)) => ts_model_kind(object, kind),
+        Some(Value::Array(kinds)) => join_ts_types(
+            kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|kind| *kind != "null")
+                .map(|kind| ts_model_kind(object, kind)),
+            TsTypePrecedence::Union,
+            " | ",
+        ),
+        _ => TsTypeExpression::primary("JsonValue".to_owned()),
+    };
+    if nullable {
+        join_ts_types(
+            [base, TsTypeExpression::primary("null".to_owned())],
+            TsTypePrecedence::Union,
+            " | ",
+        )
+    } else {
+        base
+    }
+}
+
+fn ts_model_kind(object: &serde_json::Map<String, Value>, kind: &str) -> TsTypeExpression {
+    match kind {
+        "string" => TsTypeExpression::primary("string".to_owned()),
+        "integer" | "number" => TsTypeExpression::primary("number".to_owned()),
+        "boolean" => TsTypeExpression::primary("boolean".to_owned()),
+        "null" => TsTypeExpression::primary("null".to_owned()),
+        "array" => {
+            let item = object.get("items").map_or_else(
+                || "JsonValue".to_owned(),
+                |items| {
+                    let expression = ts_model_type(items);
+                    if expression.precedence == TsTypePrecedence::Union {
+                        format!("({})", expression.text)
+                    } else {
+                        expression.text
+                    }
+                },
+            );
+            TsTypeExpression::primary(format!("{item}[]"))
+        }
+        "object" => {
+            let required = required_properties_from_object(object);
+            let mut fields = Vec::new();
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                for (name, property_schema) in properties {
+                    fields.push(format!(
+                        "{}{}: {}",
+                        ts_property_key(name),
+                        if required.contains(name.as_str()) {
+                            ""
+                        } else {
+                            "?"
+                        },
+                        ts_model_type(property_schema).text
+                    ));
+                }
+            }
+            if object.get("additionalProperties").and_then(Value::as_bool) == Some(true) {
+                let index_type = if fields.is_empty() {
+                    "JsonValue"
+                } else {
+                    "unknown"
+                };
+                fields.push(format!("[key: string]: {index_type}"));
+            }
+            TsTypeExpression::primary(format!("{{ {} }}", fields.join("; ")))
+        }
+        _ => TsTypeExpression::primary("JsonValue".to_owned()),
+    }
+}
+
 /// Emit the TypeScript input/result aliases for one operation.
 fn push_ts_operation_types(out: &mut String, operation: &Operation) {
     let prefix = pascal_case(&operation.name);
@@ -1707,13 +2108,23 @@ fn push_ts_operation_types(out: &mut String, operation: &Operation) {
     }
     out.push_str("}\n\n");
     if operation.is_sse() {
+        if let Some(model) = &operation.output_schema {
+            push_fmt!(
+                out,
+                "/** SSE payload declared as `{}` with schema `{model}`. */\nexport type {prefix}Event = {model};\n\n",
+                operation.output_type
+            );
+        }
         return;
     }
+    let (annotation, result_type) = operation.output_schema.as_ref().map_or_else(
+        || (String::new(), ts_output_type(&operation.output_type)),
+        |model| (format!(" with schema `{model}`"), model.clone()),
+    );
     push_fmt!(
         out,
-        "/** Result type declared as `{}`. */\nexport type {prefix}Result = {};\n\n",
-        operation.output_type,
-        ts_output_type(&operation.output_type)
+        "/** Result type declared as `{}`{annotation}. */\nexport type {prefix}Result = {result_type};\n\n",
+        operation.output_type
     );
 }
 
@@ -2175,11 +2586,7 @@ fn validate_ts_client_generation(
             method
         );
         let prefix = pascal_case(&operation.name);
-        let mut suffixes = vec!["Params"];
-        if !operation.is_sse() {
-            suffixes.push("Result");
-        }
-        for suffix in suffixes {
+        for suffix in ["Params", "Result", "Event"] {
             let name = format!("{prefix}{suffix}");
             anyhow::ensure!(
                 generated.insert(name.clone()),
@@ -2190,6 +2597,17 @@ fn validate_ts_client_generation(
         }
     }
 
+    for name in definition.models.keys() {
+        anyhow::ensure!(
+            name != &config.ts_client_name,
+            "model {name} collides with the configured TypeScript client class name"
+        );
+        anyhow::ensure!(
+            !generated.contains(name),
+            "model {name} collides with a generated TypeScript identifier"
+        );
+    }
+
     let mut model_names = std::collections::BTreeSet::new();
     for operation in &operations {
         if operation.is_sse() {
@@ -2198,6 +2616,9 @@ fn validate_ts_client_generation(
         collect_named_output_types(operation.output_type.trim(), &mut model_names);
     }
     for name in model_names {
+        if definition.models.contains_key(&name) {
+            continue;
+        }
         anyhow::ensure!(
             generated.insert(name.clone()),
             "output type {name} collides with a generated TypeScript identifier"

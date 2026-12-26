@@ -46,13 +46,36 @@ pub struct Note {
     pub body: String,
 }
 
+/// Current state of the note store.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsStatus {
+    /// The store contains at least one note.
+    Ready,
+    /// The store is empty.
+    Empty,
+}
+
 /// Aggregate stats about the store.
+///
+/// This is a real serialized domain value: the truth test in
+/// `tests/truth.rs` validates `serde_json::to_value(Stats)`, not a
+/// hand-written literal, against the declared `Stats` model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stats {
     /// Total number of notes.
     pub count: u32,
     /// Total characters across all bodies.
     pub chars: u64,
+    /// Current store status.
+    pub status: StatsStatus,
+    /// Last compaction time; serialized as null when never compacted.
+    pub last_compacted_at: Option<String>,
+    /// Whether the answer came from cache; omitted when not cached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_hit: Option<bool>,
+    /// Free-form consumer metadata.
+    pub metadata: Value,
 }
 
 /// Shared application state.
@@ -198,17 +221,26 @@ pub async fn execute_operation(
             }))
         }
         "ingest_batch" => execute_ingest_batch(input.body),
-        "note_stats" => {
-            let out_stats = {
-                let notes = state.notes.lock().expect("notes lock");
-                Stats {
-                    count: u32::try_from(notes.len()).unwrap_or(u32::MAX),
-                    chars: notes.iter().map(|n| n.body.chars().count() as u64).sum(),
-                }
-            };
-            Ok(serde_json::to_value(out_stats).expect("stats serialize"))
-        }
+        "note_stats" => Ok(serde_json::to_value(stats_for(state)).expect("stats serialize")),
         other => Err(bad_request(&format!("unknown operation: {other}"))),
+    }
+}
+
+/// Build the current `Stats` domain value from the live fixture store.
+fn stats_for(state: &AppState) -> Stats {
+    let notes = state.notes.lock().expect("notes lock");
+    let count = u32::try_from(notes.len()).unwrap_or(u32::MAX);
+    Stats {
+        count,
+        chars: notes.iter().map(|n| n.body.chars().count() as u64).sum(),
+        status: if notes.is_empty() {
+            StatsStatus::Empty
+        } else {
+            StatsStatus::Ready
+        },
+        last_compacted_at: None,
+        cache_hit: None,
+        metadata: serde_json::json!({"source": "notes-fixture"}),
     }
 }
 

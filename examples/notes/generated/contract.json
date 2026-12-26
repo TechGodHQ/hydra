@@ -1,4 +1,48 @@
 {
+  "models": {
+    "Stats": {
+      "additionalProperties": false,
+      "properties": {
+        "cache_hit": {
+          "type": "boolean"
+        },
+        "chars": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_compacted_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": {},
+        "status": {
+          "$ref": "#/models/StatsStatus"
+        }
+      },
+      "required": [
+        "count",
+        "chars",
+        "status",
+        "last_compacted_at",
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "StatsStatus": {
+      "enum": [
+        "ready",
+        "empty"
+      ],
+      "type": "string"
+    }
+  },
   "operations": [
     {
       "cli_command": null,
@@ -273,6 +317,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "note_stats",
+      "output_schema": "Stats",
       "output_type": "Stats",
       "parameters": [],
       "path": "/stats",

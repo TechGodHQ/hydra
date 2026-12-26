@@ -1,3 +1,26 @@
+models:
+  StatsStatus:
+    type: string
+    enum: [ready, empty]
+  Stats:
+    type: object
+    required: [count, chars, status, last_compacted_at, metadata]
+    properties:
+      count:
+        type: integer
+        minimum: 0
+      chars:
+        type: integer
+        minimum: 0
+      status:
+        $ref: "#/models/StatsStatus"
+      last_compacted_at:
+        type: [string, "null"]
+        format: date-time
+      cache_hit:
+        type: boolean
+      metadata: {}
+
 operations:
   - name: list_notes
     description: List notes, newest first.
@@ -58,6 +81,7 @@ operations:
     path: /stats
     read: true
     output_type: Stats
+    output_schema: Stats
     parameters: []
     surfaces: [http, mcp]
   - name: compact_notes

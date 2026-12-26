@@ -15,17 +15,40 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+/** Declared response model `Contact`. */
+export interface Contact {
+  display_name: string | null;
+  id: string;
+  metadata: JsonValue;
+  provider_instance?: string;
+  source: string;
+  source_id: string;
+}
+
+/** Declared response model `Thread`. */
+export interface Thread {
+  id: string;
+  last_message_at: string;
+  metadata: JsonValue;
+  participants: Contact[];
+  provider_instance?: string;
+  source: string;
+  source_id: string;
+  status: ThreadStatus;
+  title: string | null;
+}
+
+/** Declared response model `ThreadList`. */
+export type ThreadList = Thread[];
+
+/** Declared response model `ThreadStatus`. */
+export type ThreadStatus = "active" | "archived" | "deleted";
+
 /** Opaque domain model `AuditEntry`; refine this alias in the consumer. */
 export type AuditEntry = Record<string, unknown>;
 
-/** Opaque domain model `Contact`; refine this alias in the consumer. */
-export type Contact = Record<string, unknown>;
-
 /** Opaque domain model `Message`; refine this alias in the consumer. */
 export type Message = Record<string, unknown>;
-
-/** Opaque domain model `Thread`; refine this alias in the consumer. */
-export type Thread = Record<string, unknown>;
 
 /** Construction options for the generated client. */
 export interface ClientOptions {
@@ -506,8 +529,8 @@ export interface ListThreadsParams {
   cursor?: string;
 }
 
-/** Result type declared as `Vec<Thread>`. */
-export type ListThreadsResult = Array<Thread>;
+/** Result type declared as `Vec<Thread>` with schema `ThreadList`. */
+export type ListThreadsResult = ThreadList;
 
 /** List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it. */
 export interface ListContactsParams {

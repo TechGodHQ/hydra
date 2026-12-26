@@ -49,6 +49,7 @@ jobs:
           npm run check:generated --prefix examples/ts-client
           npm run typecheck --prefix examples/ts-client
           npm run test:nested-schema --prefix examples/ts-client
+          npm run test:models --prefix examples/ts-client
           npm run test:sse --prefix examples/ts-client
 
   audit:

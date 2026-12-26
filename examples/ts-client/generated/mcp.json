@@ -74,7 +74,109 @@
         "required": [],
         "type": "object"
       },
-      "name": "list_threads"
+      "name": "list_threads",
+      "outputSchema": {
+        "$defs": {
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "Thread": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_message_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "metadata": {},
+              "participants": {
+                "items": {
+                  "$ref": "#/$defs/Contact"
+                },
+                "type": "array"
+              },
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/ThreadStatus"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "title",
+              "status",
+              "participants",
+              "last_message_at",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "ThreadList": {
+            "items": {
+              "$ref": "#/$defs/Thread"
+            },
+            "type": "array"
+          },
+          "ThreadStatus": {
+            "enum": [
+              "active",
+              "archived",
+              "deleted"
+            ],
+            "type": "string"
+          }
+        },
+        "$ref": "#/$defs/ThreadList",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.",

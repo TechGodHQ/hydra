@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit false --outDir dist --declaration false",
     "test:nested-schema": "node ../../crates/hydra-codegen/tests/fixtures/nested-ts-schema/check.mjs",
+    "test:models": "node --test --test-timeout=5000 test/models.test.ts",
     "test:sse": "node --test --test-timeout=5000 test/sse.test.ts",
     "acceptance": "npm run build && node scripts/acceptance.mjs"
   },

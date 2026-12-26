@@ -228,11 +228,11 @@ documented as an IEEE-754 precision boundary for `i64`-sized values.
 Construct the generated client with `{ baseUrl, token?, fetch? }`. `token`,
 when supplied, becomes a bearer `Authorization` header; `fetch` is injectable
 for tests and non-browser runtimes. Non-2xx responses throw `ApiError` with
-the status and parsed response body. The current output model only carries
-named output type strings, not domain schemas, so named result models are
-generated as opaque `Record<string, unknown>` aliases for the consumer to
-refine. Unary operations with `surfaces: null` include the TypeScript client;
-an explicit allowlist can select `[ts_client]` or exclude it.
+the status and parsed response body. An operation that declares
+`output_schema` gets a named declaration from that model; every other named
+output type stays an opaque `Record<string, unknown>` alias for the consumer
+to refine. Unary operations with `surfaces: null` include the TypeScript
+client; an explicit allowlist can select `[ts_client]` or exclude it.
 
 An SSE operation opts into the TypeScript client only through an explicit
 allowlist; with no allowlist, SSE stays on HTTP/CLI and out of the client:
@@ -285,6 +285,103 @@ npm run check:generated
 npm run typecheck
 npm run test:sse
 ```
+
+### Declared response schemas
+
+An operation may declare its response shape against a top-level `models`
+mapping. The declaration is explicit; `output_type` remains a free-text
+label and is never parsed into a schema.
+
+```yaml
+models:
+  ThreadStatus:
+    type: string
+    enum: [active, archived, deleted]
+  Thread:
+    type: object
+    required: [id, title, status, metadata]
+    properties:
+      id: { type: string, format: uuid }
+      provider_instance: { type: string }
+      title: { type: [string, "null"] }
+      status: { $ref: "#/models/ThreadStatus" }
+      metadata: {}
+  ThreadList:
+    type: array
+    items: { $ref: "#/models/Thread" }
+
+operations:
+  - name: list_threads
+    description: List conversation threads.
+    method: GET
+    path: /threads
+    read: true
+    output_type: Vec<Thread>
+    output_schema: ThreadList
+    parameters: []
+```
+
+The supported draft 2020-12 subset is deliberately small: `type` (one name or
+an array including `null`), `properties`, `required`, `items`,
+`additionalProperties` (boolean), `enum` (non-empty JSON scalars),
+`$ref` exactly `#/models/<Name>`, `description`, `format` (`uuid`,
+`date-time`, `uri`; annotation only), `minimum`/`maximum` on numeric schemas,
+and the empty schema `{}` for free-form values. `oneOf`, `anyOf`, `allOf`,
+`not`, conditionals, pattern properties, tuple `items`, `$id`, external
+refs, and every other keyword are rejected with a diagnostic naming the model
+and JSON path.
+
+Object schemas are **closed by default**: an object without an explicit
+`additionalProperties` is emitted with `"additionalProperties": false`. Use
+`additionalProperties: true` for an open object, or `{}` for an
+unconstrained value. Optional and nullable are distinct: keep a nullable
+field in `required` and include `"null"` in its `type`; omit an optional
+field from `required` (and use `skip_serializing_if` in the producer so it is
+absent, never null). `output_schema` is invalid on `raw_request` and
+`raw_response` operations.
+
+Projections:
+
+- `generated/contract.json` gains a sorted top-level `models` object and a
+  per-operation `output_schema` key when a `describe` surface is enabled.
+  Both are omitted when nothing is declared, so existing contract bytes do
+  not change.
+- `generated/mcp.json` unary tools whose operation declares a schema gain a
+  self-contained draft 2020-12 `outputSchema` with the transitive model
+  closure under sorted `$defs` and references rewritten to `#/$defs/<Name>`.
+  Undeclared tools are unchanged; SSE operations remain excluded from MCP.
+- The TypeScript client emits deterministic named declarations — object
+  interfaces, array aliases, enum unions, primitive aliases, `JsonValue` for
+  `{}`, `?` for optional fields, `| null` for nullable fields — for models
+  reachable from a client operation. Declared result aliases reference the
+  model. Undeclared output types keep their opaque aliases; SSE operations
+  keep `AsyncIterable<SseFrame>` and gain only a payload alias
+  (`<Operation>Event`).
+
+A declaration is only adopted when its consumer validates at least one real
+serialized response value against the emitted schema in CI. The validator
+must reject an undeclared extra field on a closed object, a missing required
+field, a wrong type or enum value, a nullability mismatch, and an optional
+field serialized as `null` when it is not nullable. Hydra's own reference
+checks are `examples/notes/tests/truth.rs` (real `serde_json` serialization)
+and `examples/ts-client/test/models.test.ts` (typed fixture against the
+generated `outputSchema`).
+
+Compatibility policy: closed objects reject undeclared fields as drift;
+declaring an optional field is non-breaking when consumers regenerate before
+the producer serves it; declaring a required field, removing or renaming a
+field, tightening a type or nullability, or narrowing an enum is breaking.
+Open objects accept additional optional fields but still treat a new required
+field as breaking. Migration is opt-in per operation, and a project that
+declares nothing regenerates byte-identically. No release, tag, publication,
+deployment, or consumer repin is implied by this capability.
+
+**Rust API compatibility:** `ApiDefinition` gains `models` and `Operation`
+gains `output_schema`; both are `#[serde(default)]`, so existing YAML
+definitions load unchanged. Rust struct literals must add
+`models: BTreeMap::new()` and `output_schema: None`. Account for that public
+API break when selecting a release version; do not hide it in a consumer
+dependency repin.
 
 ### CLI-only boolean presentation flags
 
