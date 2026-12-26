@@ -148,6 +148,43 @@ constructs these literals in Rust at the inspected commits.
   their generated code and behavior. No release, tag, publication, deployment
   or consumer repin is authorized by this change.
 
+## Unreleased: opt-in generated request context (HYDRA-47)
+
+`GenerateConfig` gains one optional, serde-defaulted field,
+`request_context`, disabled by default. With no table, every existing
+artifact (`cli.rs`, `http.rs`, `mcp.json`, `ts-client/index.ts`, and
+`contract.json` where `describe` is enabled) regenerates byte-identically.
+Rust struct literals of `GenerateConfig` must add `request_context: None` (or
+`..Default::default()`); YAML loaders need no change.
+
+- The table declares the opt-in scope (`scope: operations` with an explicit
+  `operations: [...]` list — the default — or `scope: project` for every
+  unary, non-SSE, non-raw-response HTTP operation), the consumer-owned
+  context type path (`context_type`), a request-parts extractor symbol
+  (`extractor`), and a typed rejection mapper symbol (`rejection_mapper`).
+- Opted-in generated handlers extract a `GeneratedRequestContext` before the
+  body-consuming extractor. The extractor receives only
+  `&axum::http::request::Parts` — never shared application state, the request
+  body or a tool manifest — so no principal or identity can be deserialized
+  from public JSON or inferred from operation names, paths or hints. axum
+  runs the extractor before `Json`/raw bytes; a rejection returns the
+  consumer-mapped response without calling dispatch or any provider work.
+- The declared dispatch functions gain one separate typed argument,
+  `Option<&ContextType>`: `Some(&context)` for opted-in operations and `None`
+  for every other operation on the same router. `http_raw_dispatch_fn`
+  follows the same shape when the seam is enabled. A consumer enabling the
+  seam must update those dispatch signatures; `examples/notes` shows the
+  shape.
+- Validation rejects an empty or duplicate operation set, an unknown
+  operation name, an operation that does not generate HTTP, an SSE operation,
+  a `raw_response` operation, a project scope with no eligible operation, and
+  unknown `request_context` keys. SSE, raw-response, CLI and MCP surfaces are
+  unchanged.
+
+This is an opt-in generator capability, not a consumer repin, release,
+publication or deployment. Consumers that do not set the new field need no
+source or artifact change.
+
 ## Direct Cargo consumers (git tag pin)
 
 ### Iris

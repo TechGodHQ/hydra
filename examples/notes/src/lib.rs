@@ -8,7 +8,10 @@
 
 use std::{
     convert::Infallible,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use axum::{
@@ -82,6 +85,7 @@ pub struct Stats {
 #[derive(Clone, Default)]
 pub struct AppState {
     notes: Arc<Mutex<Vec<Note>>>,
+    dispatch_calls: Arc<AtomicUsize>,
 }
 
 impl AppState {
@@ -103,6 +107,16 @@ impl AppState {
         ]);
         state
     }
+
+    /// Number of HTTP dispatch functions entered so far (fixture test spy).
+    #[must_use]
+    pub fn dispatch_calls(&self) -> usize {
+        self.dispatch_calls.load(Ordering::SeqCst)
+    }
+
+    fn record_dispatch(&self) {
+        self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Typed operation error carrying an HTTP status, so every surface reports
@@ -122,6 +136,64 @@ impl std::fmt::Display for OperationError {
 }
 
 impl std::error::Error for OperationError {}
+
+/// Consumer-owned typed request context for the opt-in HTTP seam.
+///
+/// Extracted from request parts only; never from a public JSON body, an
+/// operation name, a path shape, shared application state, task-local/global
+/// storage or a tool manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestContext {
+    /// Opaque caller credential from the `x-request-context` header.
+    pub credential: String,
+}
+
+/// Consumer-owned typed rejection returned by the request-context extractor.
+#[derive(Debug)]
+pub struct RequestContextRejection {
+    /// Rejection detail for the consumer-owned response mapping.
+    pub message: String,
+}
+
+/// Extractor for the opt-in request-context seam.
+///
+/// Reads only explicit request parts (the `x-request-context` header). It
+/// performs no body access, provider I/O or shared-state lookup.
+pub fn extract_request_context(
+    parts: &axum::http::request::Parts,
+) -> Result<RequestContext, RequestContextRejection> {
+    let credential = parts
+        .headers
+        .get("x-request-context")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RequestContextRejection {
+            message: "missing x-request-context".to_string(),
+        })?;
+    Ok(RequestContext {
+        credential: credential.to_string(),
+    })
+}
+
+/// Map the typed extraction rejection to an HTTP response.
+///
+/// The seam contract is `map_err(rejection_mapper)`, so the mapper consumes
+/// the typed rejection by value.
+#[must_use]
+#[allow(clippy::needless_pass_by_value)]
+pub fn map_request_context_rejection(
+    rejection: RequestContextRejection,
+) -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({
+            "error": "request context rejected",
+            "detail": rejection.message,
+        })),
+    )
+        .into_response()
+}
 
 /// The single dispatch every generated surface funnels through: the one
 /// place operation routing lives. Returns a JSON value or a typed error; the
@@ -385,39 +457,57 @@ fn bad_request(message: &str) -> OperationError {
 
 /// HTTP adapter: run the operation and map typed errors to status codes.
 /// This is the shape generated handlers call into.
+///
+/// `context` is the separately typed request-context argument declared by the
+/// opt-in seam; it is `None` for operations that did not opt in. The fixture
+/// echoes the resolved credential in `x-request-context` so tests can observe
+/// which per-request context a handler saw.
 pub async fn execute_operation_http(
     state: &AppState,
     operation: &str,
     input: generated::GeneratedOperationInput,
+    context: Option<&RequestContext>,
 ) -> axum::response::Response {
-    match execute_operation(state, operation, input).await {
+    state.record_dispatch();
+    let mut response = match execute_operation(state, operation, input).await {
         Ok(value) => axum::Json(value).into_response(),
         Err(err) => (
             err.status,
             axum::Json(serde_json::json!({ "error": err.message })),
         )
             .into_response(),
+    };
+    if let Some(context) = context
+        && let Ok(value) = axum::http::HeaderValue::from_str(&context.credential)
+    {
+        response.headers_mut().insert("x-request-context", value);
     }
+    response
 }
 
 /// HTTP adapter for raw-request operations: the wire bytes and headers
 /// arrive untouched, so signature verification over the exact received
 /// representation is possible.
 ///
-/// This example echoes them back as JSON.
+/// This example echoes them back as JSON. The seam argument follows the same
+/// shape as the unary adapter; `echo_raw` does not opt in, so it is `None`.
 #[allow(clippy::unused_async)]
 pub async fn execute_operation_raw_http(
     state: &AppState,
     operation: &str,
     input: generated::GeneratedRawOperationInput,
+    context: Option<&RequestContext>,
 ) -> axum::response::Response {
     match operation {
-        "echo_raw" => axum::Json(serde_json::json!({
-            "bytes": input.raw_body,
-            "bytes_len": input.raw_body.len(),
-            "headers": input.headers,
-        }))
-        .into_response(),
+        "echo_raw" => {
+            state.record_dispatch();
+            axum::Json(serde_json::json!({
+                "bytes": input.raw_body,
+                "bytes_len": input.raw_body.len(),
+                "headers": input.headers,
+            }))
+            .into_response()
+        }
         _ => {
             execute_operation_http(
                 state,
@@ -427,6 +517,7 @@ pub async fn execute_operation_raw_http(
                     query: input.query,
                     body: Value::Null,
                 },
+                context,
             )
             .await
         }

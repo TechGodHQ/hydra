@@ -12,3 +12,13 @@ ts_client_name: "NotesClient"
 describe:
   cli: true
   http_path: "/contract"
+# Opt-in typed request-context seam (HYDRA-47). The fixture opts in
+# `create_note` and `ingest_batch`; every other operation keeps its previous
+# handler and passes `None`. Without this table the artifacts stay
+# byte-identical.
+request_context:
+  scope: operations
+  operations: [create_note, ingest_batch]
+  context_type: crate::RequestContext
+  extractor: crate::extract_request_context
+  rejection_mapper: crate::map_request_context_rejection

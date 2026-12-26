@@ -23,6 +23,28 @@ async fn describe_contract() -> Response {
         .expect("generated contract response uses a static valid Content-Type")
 }
 
+/// Typed request context for opted-in operations.
+///
+/// Extracted from request parts before the body-consuming extractor.
+/// The consumer extractor receives request parts only: shared state,
+/// the request body and tool manifests are not available.
+pub struct GeneratedRequestContext(crate::RequestContext);
+
+impl axum::extract::FromRequestParts<crate::AppState> for GeneratedRequestContext {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &crate::AppState,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(
+            crate::extract_request_context(parts)
+                .map(Self)
+                .map_err(crate::map_request_context_rejection),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeneratedRoute {
     pub name: &'static str,
@@ -191,6 +213,7 @@ async fn list_notes(
             query,
             body: Value::Null,
         },
+        None,
     )
     .await
 }
@@ -212,6 +235,7 @@ async fn get_note(
             query,
             body: Value::Null,
         },
+        None,
     )
     .await
 }
@@ -219,6 +243,7 @@ async fn get_note(
 async fn create_note(
     State(state): State<crate::AppState>,
     Query(query): Query<BTreeMap<String, String>>,
+    context: GeneratedRequestContext,
     Json(body): Json<Value>,
 ) -> Response {
     let input_names = declared_input_names("create_note").expect("generated operation input names are present");
@@ -236,6 +261,7 @@ async fn create_note(
             query,
             body,
         },
+        Some(&context.0),
     )
     .await
 }
@@ -257,6 +283,7 @@ async fn delete_note(
             query,
             body: Value::Null,
         },
+        None,
     )
     .await
 }
@@ -277,6 +304,7 @@ async fn note_stats(
             query,
             body: Value::Null,
         },
+        None,
     )
     .await
 }
@@ -309,6 +337,7 @@ async fn echo_raw(
             headers,
             raw_body: raw_body.to_vec(),
         },
+        None,
     )
     .await
 }
@@ -334,6 +363,7 @@ async fn annotate_note(
             query,
             body,
         },
+        None,
     )
     .await
 }
@@ -341,6 +371,7 @@ async fn annotate_note(
 async fn ingest_batch(
     State(state): State<crate::AppState>,
     Query(query): Query<BTreeMap<String, String>>,
+    context: GeneratedRequestContext,
     Json(body): Json<Value>,
 ) -> Response {
     let input_names = declared_input_names("ingest_batch").expect("generated operation input names are present");
@@ -358,6 +389,7 @@ async fn ingest_batch(
             query,
             body,
         },
+        Some(&context.0),
     )
     .await
 }
