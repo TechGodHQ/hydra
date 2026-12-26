@@ -58,6 +58,107 @@ impl DescribeConfig {
     }
 }
 
+/// Opt-in scope for the generated request-context seam.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestContextScope {
+    /// Only the explicitly listed operations extract a request context.
+    #[default]
+    Operations,
+    /// Every unary, non-streaming, non-raw-response HTTP operation extracts a
+    /// request context.
+    Project,
+}
+
+/// Opt-in request-context seam for generated HTTP handlers.
+///
+/// The context is extracted from request parts only — before any
+/// body-consuming extractor — and passed to the declared dispatch function as
+/// a separate typed argument. A typed extraction rejection is routed through
+/// the declared consumer mapper without calling dispatch, the handler body or
+/// any provider work. Absent by default: definitions and configs without this
+/// table regenerate byte-identically.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestContextConfig {
+    /// Opt-in scope: `operations` (the explicit set below) or `project`
+    /// (every eligible HTTP operation).
+    #[serde(default)]
+    pub scope: RequestContextScope,
+    /// Explicit operation names when `scope: operations`; must be empty when
+    /// `scope: project`.
+    #[serde(default)]
+    pub operations: Vec<String>,
+    /// Consumer-owned context type path, passed to dispatch as
+    /// `Option<&ContextType>`.
+    pub context_type: String,
+    /// Consumer-owned extractor symbol over request parts only, called as
+    /// `extractor(&axum::http::request::Parts)`.
+    pub extractor: String,
+    /// Consumer-owned mapper from the extractor's typed rejection to an axum
+    /// response, called as `map_err(rejection_mapper)`.
+    pub rejection_mapper: String,
+}
+
+impl RequestContextConfig {
+    /// Whether one operation opts into the request-context seam.
+    fn includes(&self, operation: &Operation) -> bool {
+        match self.scope {
+            RequestContextScope::Project => is_request_context_eligible(operation),
+            RequestContextScope::Operations => {
+                self.operations.iter().any(|name| name == &operation.name)
+            }
+        }
+    }
+
+    /// Validate table-only constraints before any definition is loaded.
+    fn validate(&self) -> Result<()> {
+        for (label, value) in [
+            ("context_type", &self.context_type),
+            ("extractor", &self.extractor),
+            ("rejection_mapper", &self.rejection_mapper),
+        ] {
+            anyhow::ensure!(
+                !value.trim().is_empty(),
+                "request_context.{label} must not be empty"
+            );
+        }
+        match self.scope {
+            RequestContextScope::Operations => {
+                anyhow::ensure!(
+                    !self.operations.is_empty(),
+                    "request_context.operations must list at least one operation when scope is `operations`"
+                );
+                let mut unique = BTreeSet::new();
+                for name in &self.operations {
+                    anyhow::ensure!(
+                        !name.trim().is_empty(),
+                        "request_context.operations must not contain an empty operation name"
+                    );
+                    anyhow::ensure!(
+                        unique.insert(name),
+                        "duplicate request_context operation name: {name}"
+                    );
+                }
+            }
+            RequestContextScope::Project => {
+                anyhow::ensure!(
+                    self.operations.is_empty(),
+                    "request_context.operations must be empty when scope is `project`"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether an operation can carry the request-context seam: it must generate
+/// the HTTP surface and stay unary (SSE and raw responses are out of this
+/// slice).
+fn is_request_context_eligible(operation: &Operation) -> bool {
+    operation.generates_http() && !operation.is_sse() && !operation.is_raw_response()
+}
+
 /// Generation options: the per-project knobs that iris hard-coded.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct GenerateConfig {
@@ -93,6 +194,11 @@ pub struct GenerateConfig {
     /// stay byte-identical.
     #[serde(default)]
     pub describe: DescribeConfig,
+    /// Optional opt-in request-context seam for generated HTTP handlers.
+    /// Disabled by default: without this table every artifact regenerates
+    /// byte-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context: Option<RequestContextConfig>,
 }
 
 fn default_sse_binding_prefix() -> String {
@@ -126,6 +232,7 @@ impl Default for GenerateConfig {
             generator_name: default_generator_name(),
             ts_client_name: default_ts_client_name(),
             describe: DescribeConfig::default(),
+            request_context: None,
         }
     }
 }
@@ -150,6 +257,9 @@ impl GenerateConfig {
             "ts_client_name collides with a generated TypeScript type: {}",
             self.ts_client_name
         );
+        if let Some(context) = &self.request_context {
+            context.validate()?;
+        }
         Ok(())
     }
 }
@@ -158,8 +268,9 @@ impl GenerateConfig {
 #[must_use]
 pub fn generate_all(definition: &ApiDefinition, config: &GenerateConfig) -> GeneratedArtifacts {
     assert!(
-        validate_describe_generation(definition, config).is_ok(),
-        "invalid describe generation configuration or collision"
+        validate_describe_generation(definition, config).is_ok()
+            && validate_request_context_generation(definition, config).is_ok(),
+        "invalid describe or request-context generation configuration or collision"
     );
     GeneratedArtifacts {
         cli_rs: generate_cli(definition, config),
@@ -181,7 +292,62 @@ pub fn generate_all(definition: &ApiDefinition, config: &GenerateConfig) -> Gene
 /// defensive assertion.
 pub fn validate_generation(definition: &ApiDefinition, config: &GenerateConfig) -> Result<()> {
     validate_ts_client_generation(definition, config)?;
-    validate_describe_generation(definition, config)
+    validate_describe_generation(definition, config)?;
+    validate_request_context_generation(definition, config)
+}
+
+/// Validate the opt-in request-context seam against the definition.
+///
+/// The seam is explicit: every selected name must be one declared, unary,
+/// non-SSE HTTP operation. SSE and raw-response operations are outside this
+/// slice, and nothing is inferred from operation names, path shapes or hints.
+fn validate_request_context_generation(
+    definition: &ApiDefinition,
+    config: &GenerateConfig,
+) -> Result<()> {
+    let Some(context) = &config.request_context else {
+        return Ok(());
+    };
+    context.validate()?;
+    if context.scope == RequestContextScope::Operations {
+        for name in &context.operations {
+            let Some(operation) = definition
+                .operations
+                .iter()
+                .find(|operation| operation.name == *name)
+            else {
+                anyhow::bail!(
+                    "request_context operation {name} is not declared in the API definition"
+                );
+            };
+            anyhow::ensure!(
+                operation.generates_http(),
+                "request_context operation {} does not generate the http surface",
+                operation.name
+            );
+            anyhow::ensure!(
+                !operation.is_sse(),
+                "request_context operation {} uses delivery: sse; \
+                 the request-context seam is unary-only",
+                operation.name
+            );
+            anyhow::ensure!(
+                !operation.is_raw_response(),
+                "request_context operation {} uses raw_response; \
+                 the request-context seam is unary-only",
+                operation.name
+            );
+        }
+    } else {
+        anyhow::ensure!(
+            definition
+                .operations
+                .iter()
+                .any(is_request_context_eligible),
+            "request_context scope `project` selects no unary HTTP operations"
+        );
+    }
+    Ok(())
 }
 
 /// Validate the opt-in generated `describe` surface configuration.
@@ -766,6 +932,9 @@ fn generate_http(definition: &ApiDefinition, config: &GenerateConfig) -> String 
     if config.describe.http_path.is_some() {
         push_http_describe_surface(&mut out);
     }
+    if let Some(context) = &config.request_context {
+        push_request_context_surface(&mut out, context, &config.http_state_type);
+    }
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
     out.push_str("pub struct GeneratedRoute {\n");
     out.push_str("    pub name: &'static str,\n");
@@ -957,8 +1126,55 @@ fn push_http_describe_surface(out: &mut String) {
     out.push_str("}\n\n");
 }
 
+/// Emit the opt-in typed request-context wrapper.
+///
+/// The wrapper is a `FromRequestParts` extractor, so axum runs it before the
+/// body-consuming extractor: a rejection never reaches the handler body, the
+/// declared dispatch function or provider work. Only request parts are handed
+/// to the consumer extractor — never shared state, the request body or a tool
+/// manifest — so identity cannot be inferred from any of those.
+fn push_request_context_surface(
+    out: &mut String,
+    context: &RequestContextConfig,
+    state_type: &str,
+) {
+    out.push_str("/// Typed request context for opted-in operations.\n");
+    out.push_str("///\n");
+    out.push_str("/// Extracted from request parts before the body-consuming extractor.\n");
+    out.push_str("/// The consumer extractor receives request parts only: shared state,\n");
+    out.push_str("/// the request body and tool manifests are not available.\n");
+    out.push_str("pub struct GeneratedRequestContext(");
+    out.push_str(&context.context_type);
+    out.push_str(");\n\n");
+    out.push_str("impl axum::extract::FromRequestParts<");
+    out.push_str(state_type);
+    out.push_str("> for GeneratedRequestContext {\n");
+    out.push_str("    type Rejection = Response;\n\n");
+    out.push_str("    fn from_request_parts(\n");
+    out.push_str("        parts: &mut axum::http::request::Parts,\n");
+    out.push_str("        _state: &");
+    out.push_str(state_type);
+    out.push_str(",\n");
+    out.push_str(
+        "    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {\n",
+    );
+    out.push_str("        std::future::ready(\n");
+    out.push_str("            ");
+    out.push_str(&context.extractor);
+    out.push_str("(parts)\n");
+    out.push_str("                .map(Self)\n");
+    out.push_str("                .map_err(");
+    out.push_str(&context.rejection_mapper);
+    out.push_str("),\n");
+    out.push_str("        )\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+}
+
 /// Emit one unary axum handler for a non-streaming HTTP operation.
 fn push_unary_handler(out: &mut String, operation: &Operation, config: &GenerateConfig) {
+    let request_context = config.request_context.as_ref();
+    let context_opted_in = request_context.is_some_and(|context| context.includes(operation));
     let has_path = operation
         .parameters
         .iter()
@@ -988,6 +1204,9 @@ fn push_unary_handler(out: &mut String, operation: &Operation, config: &Generate
         out.push_str("    Path(path): Path<BTreeMap<String, String>>,\n");
     }
     out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
+    if context_opted_in {
+        out.push_str("    context: GeneratedRequestContext,\n");
+    }
     if has_body {
         out.push_str("    Json(body): Json<Value>,\n");
     }
@@ -1023,6 +1242,11 @@ fn push_unary_handler(out: &mut String, operation: &Operation, config: &Generate
         out.push_str("            body: Value::Null,\n");
     }
     out.push_str("        },\n");
+    if context_opted_in {
+        out.push_str("        Some(&context.0),\n");
+    } else if request_context.is_some() {
+        out.push_str("        None,\n");
+    }
     out.push_str("    )\n");
     out.push_str("    .await\n");
     out.push_str("}\n");
@@ -1037,6 +1261,8 @@ fn push_raw_handler(
     config: &GenerateConfig,
     has_path: bool,
 ) {
+    let request_context = config.request_context.as_ref();
+    let context_opted_in = request_context.is_some_and(|context| context.includes(operation));
     out.push_str("async fn ");
     out.push_str(&operation.name);
     out.push_str("(\n");
@@ -1049,6 +1275,9 @@ fn push_raw_handler(
         out.push_str("    Path(path): Path<BTreeMap<String, String>>,\n");
     }
     out.push_str("    Query(query): Query<BTreeMap<String, String>>,\n");
+    if context_opted_in {
+        out.push_str("    context: GeneratedRequestContext,\n");
+    }
     // HeaderMap before Bytes: extractors run in declaration order and the
     // body must be buffered last.
     out.push_str("    headers: HeaderMap,\n");
@@ -1086,6 +1315,11 @@ fn push_raw_handler(
     out.push_str("            headers,\n");
     out.push_str("            raw_body: raw_body.to_vec(),\n");
     out.push_str("        },\n");
+    if context_opted_in {
+        out.push_str("        Some(&context.0),\n");
+    } else if request_context.is_some() {
+        out.push_str("        None,\n");
+    }
     out.push_str("    )\n");
     out.push_str("    .await\n");
     out.push_str("}\n");

@@ -53,6 +53,15 @@ authorized by this section.
   objects, the sorted `models` table in `contract.json`, self-contained MCP
   `outputSchema` with sorted `$defs`, and named TypeScript model/result/event
   types; undeclared projects regenerate byte-identically.
+- HYDRA-47 — opt-in typed request-context seam for generated HTTP handlers: a
+  defaulted `GenerateConfig.request_context` table declares an explicit
+  operation set or project-wide scope plus a consumer-owned context type,
+  request-parts extractor and typed rejection mapper. Opted-in handlers
+  extract the context from request parts before the body-consuming extractor
+  and pass `Option<&Context>` as a separate dispatch argument; a typed
+  rejection takes the consumer-mapped response path with no dispatch call.
+  `examples/notes` opts in `create_note` and `ingest_batch`. Definitions and
+  configs without the table regenerate byte-identically.
 
 ## v0.4.1 — 2026-12-17
 

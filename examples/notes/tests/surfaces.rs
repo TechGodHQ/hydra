@@ -79,6 +79,7 @@ async fn create_then_read_roundtrip_over_http() {
         &state,
         Request::post("/notes")
             .header("content-type", "application/json")
+            .header("x-request-context", "test-context")
             .body(Body::from(
                 serde_json::to_string(&json!({"title": "t", "body": "b"})).unwrap(),
             ))
@@ -384,6 +385,7 @@ async fn ingest_batch_uses_one_declared_contract_over_http_and_dispatch() {
         &state,
         Request::post("/ingest/batches")
             .header("content-type", "application/json")
+            .header("x-request-context", "test-context")
             .body(Body::from(serde_json::to_string(&batch).unwrap()))
             .unwrap(),
     )
@@ -508,6 +510,7 @@ async fn undeclared_body_key_is_rejected_and_write_does_not_run() {
         &state,
         Request::post("/notes")
             .header("content-type", "application/json")
+            .header("x-request-context", "test-context")
             .body(Body::from(
                 serde_json::to_string(&json!({"title": "t", "body": "b", "bogus": true})).unwrap(),
             ))
