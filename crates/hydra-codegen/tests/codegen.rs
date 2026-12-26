@@ -2971,6 +2971,90 @@ fn declared_models_project_into_mcp_output_schema() {
     );
 }
 
+const SINGLE_MODEL_ROOTS_DEFINITION: &str = r##"
+models:
+  Item:
+    type: object
+    required: [name]
+    properties:
+      name: { type: string }
+  Node:
+    type: object
+    required: [name, children]
+    properties:
+      name: { type: string }
+      children:
+        type: array
+        items: { $ref: "#/models/Node" }
+operations:
+  - name: get_item
+    description: Read one item.
+    method: GET
+    path: /item
+    read: true
+    output_type: Item
+    output_schema: Item
+    parameters: []
+  - name: get_tree
+    description: Read one tree.
+    method: GET
+    path: /tree
+    read: true
+    output_type: Node
+    output_schema: Node
+    parameters: []
+"##;
+
+#[test]
+fn declared_models_mcp_output_schema_handles_single_model_roots() {
+    let definition: ApiDefinition = serde_yaml::from_str(SINGLE_MODEL_ROOTS_DEFINITION)
+        .expect("single-model-root definition parses");
+    hydra_core::validate::validate_definition(&definition)
+        .expect("single-model-root definition validates");
+    let artifacts = generate_all(&definition, &declared_models_config());
+    let mcp: serde_json::Value = serde_json::from_str(&artifacts.mcp_json).unwrap();
+    let tools = mcp["tools"].as_array().unwrap();
+
+    let item_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "get_item")
+        .expect("get_item tool")["outputSchema"];
+    assert!(
+        item_schema.get("$ref").is_none() && item_schema.get("$defs").is_none(),
+        "a single model with no references must stay inline: {item_schema}"
+    );
+    assert_eq!(item_schema["type"], "object");
+    assert_eq!(item_schema["properties"]["name"]["type"], "string");
+    assert_eq!(item_schema["additionalProperties"], false);
+    assert_eq!(
+        item_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+
+    let node_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "get_tree")
+        .expect("get_tree tool")["outputSchema"];
+    assert_eq!(
+        node_schema["$ref"], "#/$defs/Node",
+        "a self-recursive root must use the root $ref + $defs form: {node_schema}"
+    );
+    let defs = node_schema["$defs"]
+        .as_object()
+        .expect("self-recursive root must carry $defs");
+    let def_names: Vec<&str> = defs.keys().map(String::as_str).collect();
+    assert_eq!(def_names, ["Node"]);
+    assert_eq!(
+        defs["Node"]["properties"]["children"]["items"]["$ref"], "#/$defs/Node",
+        "the self-reference must resolve inside $defs"
+    );
+    assert_eq!(defs["Node"]["additionalProperties"], false);
+    assert!(
+        node_schema.get("properties").is_none(),
+        "the root schema must move under $defs rather than stay inline"
+    );
+}
+
 #[test]
 fn declared_models_project_named_typescript_declarations() {
     let definition = declared_models_definition();

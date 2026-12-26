@@ -1600,7 +1600,8 @@ fn rewrite_model_refs(schema: &Value) -> Value {
 /// Build the self-contained draft 2020-12 `outputSchema` for one tool.
 ///
 /// A model with no references is emitted inline. A model whose closure spans
-/// more than one declared model is emitted as a root `$ref` plus sorted
+/// more than one declared model, or whose own schema contains any reference
+/// (including a self-reference), is emitted as a root `$ref` plus sorted
 /// `$defs`, with every reference rewritten into the definitions namespace.
 fn mcp_output_schema(models: &BTreeMap<String, ModelSchema>, root: &str) -> Value {
     let closure = model_closure(models, [root.to_owned()]);
@@ -1612,7 +1613,12 @@ fn mcp_output_schema(models: &BTreeMap<String, ModelSchema>, root: &str) -> Valu
                 .map(|schema| (name.clone(), normalize_model_schema(schema)))
         })
         .collect();
-    if closure.len() == 1 {
+    let root_has_refs = normalized.get(root).is_some_and(|schema| {
+        let mut refs = BTreeSet::new();
+        collect_model_refs(schema, &mut refs);
+        !refs.is_empty()
+    });
+    if closure.len() == 1 && !root_has_refs {
         let root_schema = normalized
             .get(root)
             .and_then(Value::as_object)
