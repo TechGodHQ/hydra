@@ -201,6 +201,7 @@ fn context_page_definition() -> ApiDefinition {
     // value are consumer-owned. Hydra only projects this explicit unary
     // operation and preserves its dispatch result without domain semantics.
     ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![Operation {
             name: "get_context_page".into(),
             description: "Read one cursor-paginated context page.".into(),
@@ -208,6 +209,7 @@ fn context_page_definition() -> ApiDefinition {
             path: "/v1/context".into(),
             read: true,
             output_type: "ContextPage".into(),
+            output_schema: None,
             parameters: vec![
                 Parameter {
                     name: "limit".into(),
@@ -247,6 +249,7 @@ fn context_page_definition() -> ApiDefinition {
 
 fn sample_definition() -> ApiDefinition {
     ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![Operation {
             name: "list_items".into(),
             description: "List items.".into(),
@@ -254,6 +257,7 @@ fn sample_definition() -> ApiDefinition {
             path: "/items".into(),
             read: true,
             output_type: "Vec<Item>".into(),
+            output_schema: None,
             parameters: vec![Parameter {
                 name: "limit".into(),
                 description: "Max items.".into(),
@@ -298,6 +302,7 @@ fn raw_response_fixture_config() -> GenerateConfig {
 
 fn validate_raw_response_operation(operation: Operation) -> anyhow::Result<()> {
     hydra_core::validate::validate_definition(&ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![operation],
     })
 }
@@ -341,6 +346,7 @@ fn adding_operation_changes_every_surface() {
         path: "/items".into(),
         read: false,
         output_type: "Item".into(),
+        output_schema: None,
         parameters: vec![],
         delivery: Delivery::Unary,
         surfaces: None,
@@ -380,6 +386,7 @@ fn sse_operations_are_excluded_from_mcp_and_unary_routes() {
         path: "/events".into(),
         read: true,
         output_type: "Event".into(),
+        output_schema: None,
         parameters: vec![],
         delivery: Delivery::Sse,
         surfaces: Some(vec![hydra_core::Surface::Http, hydra_core::Surface::Cli]),
@@ -613,6 +620,7 @@ fn sse_operations_opt_into_typescript_streaming_surface() {
     ]);
 
     let definition = ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![operation.clone()],
     };
     assert!(hydra_core::validate::validate_definition(&definition).is_ok());
@@ -628,6 +636,7 @@ fn sse_operations_opt_into_typescript_streaming_surface() {
     let mut excluded = operation.clone();
     excluded.surfaces = Some(vec![hydra_core::Surface::Http]);
     let excluded_definition = ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![excluded],
     };
     assert!(hydra_core::validate::validate_definition(&excluded_definition).is_ok());
@@ -642,6 +651,7 @@ fn sse_operations_opt_into_typescript_streaming_surface() {
         hydra_core::Surface::TsClient,
     ]);
     let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![mcp],
     })
     .expect_err("SSE must remain excluded from MCP even with a TypeScript client");
@@ -658,6 +668,7 @@ fn sse_operations_opt_into_typescript_streaming_surface() {
         cli: None,
     }];
     let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![body],
     })
     .expect_err("SSE with a request body must be rejected");
@@ -706,6 +717,7 @@ fn sse_typescript_names_are_collision_checked() {
     let mut colliding = stream.clone();
     colliding.name = "subscribe__events".into();
     let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![stream.clone(), colliding],
     })
     .expect_err("colliding SSE methods must be rejected");
@@ -718,6 +730,7 @@ fn sse_typescript_names_are_collision_checked() {
     let mut reserved = stream.clone();
     reserved.name = "open_sse".into();
     let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![reserved],
     })
     .expect_err("SSE helper member names must be reserved");
@@ -732,6 +745,7 @@ fn sse_typescript_names_are_collision_checked() {
     let mut unary = sample_definition().operations[0].clone();
     unary.output_type = "SseFrame".into();
     let error = hydra_core::validate::validate_definition(&ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![output_collision, unary],
     })
     .expect_err("an output model must not shadow the streaming record type");
@@ -756,6 +770,7 @@ fn sse_client_name_cannot_shadow_streaming_runtime_types() {
         hydra_core::Surface::TsClient,
     ]);
     let definition = ApiDefinition {
+        models: std::collections::BTreeMap::new(),
         operations: vec![stream],
     };
 
@@ -870,6 +885,7 @@ fn raw_request_operation_generates_raw_handler() {
         path: "/hooks/ingest".into(),
         read: false,
         output_type: "Value".into(),
+        output_schema: None,
         parameters: vec![],
         delivery: Delivery::Unary,
         surfaces: Some(vec![hydra_core::Surface::Http]),
@@ -923,6 +939,7 @@ fn raw_request_operation_with_path_parameter_extracts_typed_path() {
         path: "/hooks/{source}/ingest".into(),
         read: false,
         output_type: "Value".into(),
+        output_schema: None,
         parameters: vec![Parameter {
             name: "source".into(),
             description: "Hook source identifier.".into(),
@@ -2722,5 +2739,443 @@ fn raw_response_scratch_check_fails_closed_without_lockfile() {
     assert!(
         log.contains("lock file") || log.contains("Cargo.lock") || log.contains("offline"),
         "fail-closed scratch check must report an offline resolution failure:\n{log}"
+    );
+}
+
+// ── declared operation response schemas (HYDRA-46) ─────────────────────────
+
+const DECLARED_MODELS_DEFINITION: &str = r##"
+models:
+  Contact:
+    type: object
+    required: [id, display_name, metadata]
+    properties:
+      id: { type: string, format: uuid }
+      provider_instance: { type: string }
+      display_name: { type: [string, "null"] }
+      metadata: {}
+  Status:
+    type: string
+    enum: [active, archived]
+  Thread:
+    type: object
+    required: [id, title, status, participants, metadata]
+    properties:
+      id: { type: string }
+      title: { type: [string, "null"] }
+      nickname: { type: [string, "null"] }
+      status: { $ref: "#/models/Status" }
+      participants:
+        type: array
+        items: { $ref: "#/models/Contact" }
+      tags:
+        type: object
+        additionalProperties: true
+      extra:
+        type: object
+        properties:
+          note: { type: string }
+      extra_map:
+        type: object
+        additionalProperties: true
+        properties:
+          label: { type: string }
+      linked: { $ref: "#/models/Thread" }
+      metadata: {}
+  ThreadList:
+    type: array
+    items: { $ref: "#/models/Thread" }
+  ThreadPage:
+    type: object
+    required: [items, next_cursor, status]
+    properties:
+      items:
+        type: array
+        items: { $ref: "#/models/Thread" }
+      next_cursor: { type: [string, "null"] }
+      status: { $ref: "#/models/Status" }
+operations:
+  - name: list_threads
+    description: List threads.
+    method: GET
+    path: /threads
+    read: true
+    output_type: Vec<Thread>
+    output_schema: ThreadList
+    parameters: []
+  - name: page_threads
+    description: Read one retained page of threads.
+    method: GET
+    path: /threads/page
+    read: true
+    output_type: RetainedPage<Thread>
+    output_schema: ThreadPage
+    parameters: []
+  - name: watch_threads
+    description: Stream thread events.
+    method: GET
+    path: /threads/events
+    read: true
+    output_type: Thread
+    output_schema: Thread
+    parameters: []
+    delivery: sse
+    surfaces: [http, ts_client]
+  - name: list_audit
+    description: List audit entries without a declared schema.
+    method: GET
+    path: /audit
+    read: true
+    output_type: Vec<AuditEntry>
+    parameters: []
+  - name: delete_thread
+    description: Delete a thread.
+    method: POST
+    path: /threads/{thread_id}/delete
+    read: false
+    output_type: "()"
+    parameters:
+      - name: thread_id
+        description: Thread id.
+        type: string
+        required: true
+        location: path
+"##;
+
+fn declared_models_definition() -> ApiDefinition {
+    serde_yaml::from_str(DECLARED_MODELS_DEFINITION).expect("declared-model definition parses")
+}
+
+fn declared_models_config() -> GenerateConfig {
+    serde_yaml::from_str(
+        "http_dispatch_fn: super::dispatch\nhttp_state_type: crate::State\ndescribe:\n  cli: true\n",
+    )
+    .expect("declared-model generation config parses")
+}
+
+#[test]
+fn declared_models_project_into_contract() {
+    let definition = declared_models_definition();
+    hydra_core::validate::validate_definition(&definition)
+        .expect("declared-model definition validates");
+    let artifacts = generate_all(&definition, &declared_models_config());
+
+    let contract: serde_json::Value =
+        serde_json::from_str(artifacts.contract_json.as_deref().unwrap()).unwrap();
+    let model_names: Vec<&str> = contract["models"]
+        .as_object()
+        .expect("models object present")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        model_names,
+        ["Contact", "Status", "Thread", "ThreadList", "ThreadPage"]
+    );
+    assert_eq!(
+        contract["models"]["Thread"]["additionalProperties"],
+        serde_json::json!(false),
+        "object closure must be emitted explicitly"
+    );
+    let linked_ref = contract["models"]["Thread"]["properties"]["linked"]["$ref"]
+        .as_str()
+        .expect("declared $ref string");
+    let linked_target = linked_ref
+        .strip_prefix("#/models/")
+        .expect("$ref targets the models map");
+    assert!(
+        contract["models"].get(linked_target).is_some(),
+        "contract $ref must resolve inside the contract document"
+    );
+    let operations = contract["operations"].as_array().unwrap();
+    let list_threads = operations
+        .iter()
+        .find(|operation| operation["name"] == "list_threads")
+        .unwrap();
+    assert_eq!(list_threads["output_schema"], "ThreadList");
+    let page_threads = operations
+        .iter()
+        .find(|operation| operation["name"] == "page_threads")
+        .unwrap();
+    assert_eq!(page_threads["output_schema"], "ThreadPage");
+    let delete_thread = operations
+        .iter()
+        .find(|operation| operation["name"] == "delete_thread")
+        .unwrap();
+    assert!(
+        delete_thread.get("output_schema").is_none(),
+        "an undeclared operation must not gain an output_schema key"
+    );
+}
+
+#[test]
+fn declared_models_project_into_mcp_output_schema() {
+    let definition = declared_models_definition();
+    hydra_core::validate::validate_definition(&definition)
+        .expect("declared-model definition validates");
+    let artifacts = generate_all(&definition, &declared_models_config());
+    let mcp: serde_json::Value = serde_json::from_str(&artifacts.mcp_json).unwrap();
+    let tools = mcp["tools"].as_array().unwrap();
+    let thread_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_threads")
+        .unwrap();
+    let schema = &thread_tool["outputSchema"];
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(schema["$ref"], "#/$defs/ThreadList");
+    let defs = schema["$defs"].as_object().expect("$defs object");
+    let def_names: Vec<&str> = defs.keys().map(String::as_str).collect();
+    assert_eq!(def_names, ["Contact", "Status", "Thread", "ThreadList"]);
+    assert_eq!(
+        defs["Thread"]["properties"]["status"]["$ref"],
+        "#/$defs/Status"
+    );
+    assert_eq!(
+        defs["Thread"]["properties"]["participants"]["items"]["$ref"],
+        "#/$defs/Contact"
+    );
+    assert_eq!(defs["ThreadList"]["items"]["$ref"], "#/$defs/Thread");
+    assert_eq!(defs["Thread"]["additionalProperties"], false);
+    assert_eq!(defs["Contact"]["additionalProperties"], false);
+    let page_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "page_threads")
+        .unwrap();
+    let page_schema = &page_tool["outputSchema"];
+    assert_eq!(page_schema["$ref"], "#/$defs/ThreadPage");
+    let page_defs = page_schema["$defs"].as_object().unwrap();
+    let page_def_names: Vec<&str> = page_defs.keys().map(String::as_str).collect();
+    assert_eq!(
+        page_def_names,
+        ["Contact", "Status", "Thread", "ThreadPage"],
+        "wrapper composition must embed the full sorted reference closure"
+    );
+    assert_eq!(
+        page_defs["ThreadPage"]["properties"]["items"]["items"]["$ref"],
+        "#/$defs/Thread"
+    );
+    let audit_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_audit")
+        .unwrap();
+    assert!(
+        audit_tool.get("outputSchema").is_none(),
+        "an undeclared unary tool must stay byte-identical"
+    );
+    assert!(
+        !artifacts.mcp_json.contains("watch_threads"),
+        "SSE operations stay excluded from MCP"
+    );
+}
+
+const SINGLE_MODEL_ROOTS_DEFINITION: &str = r##"
+models:
+  Item:
+    type: object
+    required: [name]
+    properties:
+      name: { type: string }
+  Node:
+    type: object
+    required: [name, children]
+    properties:
+      name: { type: string }
+      children:
+        type: array
+        items: { $ref: "#/models/Node" }
+operations:
+  - name: get_item
+    description: Read one item.
+    method: GET
+    path: /item
+    read: true
+    output_type: Item
+    output_schema: Item
+    parameters: []
+  - name: get_tree
+    description: Read one tree.
+    method: GET
+    path: /tree
+    read: true
+    output_type: Node
+    output_schema: Node
+    parameters: []
+"##;
+
+#[test]
+fn declared_models_mcp_output_schema_handles_single_model_roots() {
+    let definition: ApiDefinition = serde_yaml::from_str(SINGLE_MODEL_ROOTS_DEFINITION)
+        .expect("single-model-root definition parses");
+    hydra_core::validate::validate_definition(&definition)
+        .expect("single-model-root definition validates");
+    let artifacts = generate_all(&definition, &declared_models_config());
+    let mcp: serde_json::Value = serde_json::from_str(&artifacts.mcp_json).unwrap();
+    let tools = mcp["tools"].as_array().unwrap();
+
+    let item_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "get_item")
+        .expect("get_item tool")["outputSchema"];
+    assert!(
+        item_schema.get("$ref").is_none() && item_schema.get("$defs").is_none(),
+        "a single model with no references must stay inline: {item_schema}"
+    );
+    assert_eq!(item_schema["type"], "object");
+    assert_eq!(item_schema["properties"]["name"]["type"], "string");
+    assert_eq!(item_schema["additionalProperties"], false);
+    assert_eq!(
+        item_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+
+    let node_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "get_tree")
+        .expect("get_tree tool")["outputSchema"];
+    assert_eq!(
+        node_schema["$ref"], "#/$defs/Node",
+        "a self-recursive root must use the root $ref + $defs form: {node_schema}"
+    );
+    let defs = node_schema["$defs"]
+        .as_object()
+        .expect("self-recursive root must carry $defs");
+    let def_names: Vec<&str> = defs.keys().map(String::as_str).collect();
+    assert_eq!(def_names, ["Node"]);
+    assert_eq!(
+        defs["Node"]["properties"]["children"]["items"]["$ref"], "#/$defs/Node",
+        "the self-reference must resolve inside $defs"
+    );
+    assert_eq!(defs["Node"]["additionalProperties"], false);
+    assert!(
+        node_schema.get("properties").is_none(),
+        "the root schema must move under $defs rather than stay inline"
+    );
+}
+
+#[test]
+fn declared_models_project_named_typescript_declarations() {
+    let definition = declared_models_definition();
+    hydra_core::validate::validate_definition(&definition).unwrap();
+    let artifacts = generate_all(&definition, &GenerateConfig::default());
+    let ts = &artifacts.ts_client_ts;
+
+    let contact = ts
+        .find("export interface Contact {")
+        .expect("Contact interface");
+    let status = ts
+        .find("export type Status = \"active\" | \"archived\";")
+        .expect("Status union");
+    let thread = ts
+        .find("export interface Thread {")
+        .expect("Thread interface");
+    let list = ts
+        .find("export type ThreadList = Thread[];")
+        .expect("ThreadList alias");
+    let page = ts
+        .find("export interface ThreadPage {")
+        .expect("ThreadPage interface");
+    assert!(contact < status && status < thread && thread < list && list < page);
+    assert!(ts.contains("provider_instance?: string;"));
+    assert!(ts.contains("display_name: string | null;"));
+    assert!(ts.contains("metadata: JsonValue;"));
+    assert!(ts.contains("nickname?: string | null;"));
+    assert!(ts.contains("linked?: Thread;"));
+    assert!(ts.contains("tags?: { [key: string]: JsonValue };"));
+    assert!(ts.contains("extra?: { note?: string };"));
+    assert!(ts.contains("extra_map?: { label?: string; [key: string]: unknown };"));
+    assert!(ts.contains("export type ListThreadsResult = ThreadList;"));
+    assert!(ts.contains("export type PageThreadsResult = ThreadPage;"));
+    assert!(ts.contains("export type WatchThreadsEvent = Thread;"));
+    assert!(ts.contains("AsyncIterable<SseFrame>"));
+    assert!(ts.contains("export type AuditEntry = Record<string, unknown>;"));
+    assert!(
+        !ts.contains("export type Thread = Record<string, unknown>;"),
+        "a declared model must replace the opaque alias"
+    );
+    assert!(
+        !ts.contains("export type ThreadList = Record<string, unknown>;"),
+        "a declared array model must not stay opaque"
+    );
+}
+
+#[test]
+fn declared_models_generation_is_byte_deterministic() {
+    let definition = declared_models_definition();
+    let config = declared_models_config();
+    let first = generate_all(&definition, &config);
+    let second = generate_all(&definition, &config);
+    assert_eq!(first.cli_rs, second.cli_rs);
+    assert_eq!(first.http_rs, second.http_rs);
+    assert_eq!(first.mcp_json, second.mcp_json);
+    assert_eq!(first.ts_client_ts, second.ts_client_ts);
+    assert_eq!(first.contract_json, second.contract_json);
+
+    let temp = tempfile::tempdir().unwrap();
+    let first_dir = temp.path().join("first");
+    let second_dir = temp.path().join("second");
+    write_generated(&first_dir, &first).unwrap();
+    write_generated(&second_dir, &second).unwrap();
+    for artifact in [
+        "cli.rs",
+        "http.rs",
+        "mcp.json",
+        "ts-client/index.ts",
+        "contract.json",
+    ] {
+        assert_eq!(
+            fs::read(first_dir.join(artifact)).unwrap(),
+            fs::read(second_dir.join(artifact)).unwrap(),
+            "two writes differ for {artifact}"
+        );
+    }
+}
+
+#[test]
+fn empty_models_declaration_keeps_existing_artifacts_byte_identical() {
+    let without = r"
+operations:
+  - name: list_items
+    description: List items.
+    method: GET
+    path: /items
+    read: true
+    output_type: Vec<Item>
+    parameters:
+      - name: limit
+        description: Max items.
+        type: u32
+        required: false
+        location: query
+";
+    let with = format!("models: {{}}\n{without}");
+    let without_models: ApiDefinition = serde_yaml::from_str(without).unwrap();
+    let with_models: ApiDefinition = serde_yaml::from_str(&with).unwrap();
+    hydra_core::validate::validate_definition(&with_models).unwrap();
+    let with_models = generate_all(&with_models, &GenerateConfig::default());
+    let without_models = generate_all(&without_models, &GenerateConfig::default());
+    assert_eq!(with_models.cli_rs, without_models.cli_rs);
+    assert_eq!(with_models.http_rs, without_models.http_rs);
+    assert_eq!(with_models.mcp_json, without_models.mcp_json);
+    assert_eq!(with_models.ts_client_ts, without_models.ts_client_ts);
+    assert_eq!(with_models.contract_json, without_models.contract_json);
+}
+
+#[test]
+fn declared_model_name_cannot_shadow_configured_client_class() {
+    let definition: ApiDefinition = serde_yaml::from_str(
+        "models:\n  HydraClient: { type: string }\noperations:\n  - name: list_items\n    description: List items.\n    method: GET\n    path: /items\n    read: true\n    output_type: Vec<Item>\n    parameters: []\n",
+    )
+    .unwrap();
+    hydra_core::validate::validate_definition(&definition).unwrap();
+    let error = validate_generation(&definition, &GenerateConfig::default())
+        .expect_err("model name colliding with the client class must be rejected");
+    assert!(
+        error.to_string().contains(
+            "model HydraClient collides with the configured TypeScript client class name"
+        ),
+        "unexpected diagnostic: {error}"
     );
 }

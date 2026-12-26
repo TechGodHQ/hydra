@@ -1,4 +1,54 @@
 # Iris API operation definition — single source of truth for generated surfaces.
+models:
+  ThreadStatus:
+    type: string
+    enum: [active, archived, deleted]
+  Contact:
+    type: object
+    required: [id, source, source_id, display_name, metadata]
+    properties:
+      id:
+        type: string
+        format: uuid
+      source:
+        type: string
+      provider_instance:
+        type: string
+      source_id:
+        type: string
+      display_name:
+        type: [string, "null"]
+      metadata: {}
+  Thread:
+    type: object
+    required: [id, source, source_id, title, status, participants, last_message_at, metadata]
+    properties:
+      id:
+        type: string
+        format: uuid
+      source:
+        type: string
+      provider_instance:
+        type: string
+      source_id:
+        type: string
+      title:
+        type: [string, "null"]
+      status:
+        $ref: "#/models/ThreadStatus"
+      participants:
+        type: array
+        items:
+          $ref: "#/models/Contact"
+      last_message_at:
+        type: string
+        format: date-time
+      metadata: {}
+  ThreadList:
+    type: array
+    items:
+      $ref: "#/models/Thread"
+
 operations:
   - name: list_messages
     description: List normalized messages in a thread.
@@ -28,6 +78,7 @@ operations:
     path: /threads
     read: true
     output_type: Vec<Thread>
+    output_schema: ThreadList
     parameters:
       - name: limit
         description: Maximum number of threads to return.

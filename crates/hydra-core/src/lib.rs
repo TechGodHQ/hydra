@@ -12,7 +12,7 @@
 //! This model is extracted from iris's `iris-codegen` and generalized for
 //! reuse across `TechGodHQ` projects.
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
@@ -52,9 +52,24 @@ pub const RUST_KEYWORDS: &[&str] = &[
     "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
 ];
 
+/// One declared response model: a JSON Schema value from the supported
+/// subset, validated by [`validate`].
+///
+/// Models are declared, never inferred: an operation references one with
+/// [`Operation::output_schema`], and every schema-aware surface projects that
+/// declaration. The model name is a `PascalCase` identifier and occupies the
+/// generated TypeScript type namespace.
+pub type ModelSchema = serde_json::Value;
+
 /// An API definition: the operations a project exposes on its surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ApiDefinition {
+    /// Optional, explicitly declared response models, keyed by model name.
+    ///
+    /// Serde-defaulted and omitted from serialization when empty, so every
+    /// existing definition loads and regenerates byte-identically.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelSchema>,
     /// Operations exposed by the project.
     pub operations: Vec<Operation>,
 }
@@ -75,7 +90,18 @@ pub struct Operation {
     /// Whether this is a read-only operation. Reads must be GET, writes POST.
     pub read: bool,
     /// Rust-ish output type documentation for generated surfaces.
+    ///
+    /// This is a free-text label and is never parsed into a schema. Use
+    /// [`Operation::output_schema`] to declare the response shape.
     pub output_type: String,
+    /// Optional declared response model name.
+    ///
+    /// References exactly one entry in [`ApiDefinition::models`]. The schema
+    /// is authoritative for response shape on every schema-aware surface;
+    /// `output_type` stays documentation. Invalid on `raw_request` and
+    /// `raw_response` operations, whose response is exact consumer bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<String>,
     /// Input parameters for the operation.
     #[serde(default)]
     pub parameters: Vec<Parameter>,

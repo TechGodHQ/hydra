@@ -110,6 +110,44 @@ pinned to an older tag keep their current generated code and behavior.
   items above. Repin, regeneration, publication and deployment remain separately
   authorized in each repository.
 
+## Unreleased: declared operation response schemas (HYDRA-46)
+
+`ApiDefinition` gains a serde-defaulted `models: BTreeMap<String, ModelSchema>`
+and `Operation` gains a serde-defaulted `output_schema: Option<String>`. Both
+are omitted from serialization when absent, so every existing YAML definition
+continues to load and regenerate byte-identically. Rust struct literals must
+add `models: BTreeMap::new()` / `output_schema: None` (or use
+`..Default::default()` for `Operation` where applicable). No canonical consumer
+constructs these literals in Rust at the inspected commits.
+
+- An operation may declare `output_schema: <Model>`, naming exactly one
+  declared model. `output_type` remains a free-text label and is never parsed
+  into a schema.
+- Supported model subset: `type` (single or array including `null`),
+  `properties`, `required`, `items`, boolean `additionalProperties`, `enum`,
+  `$ref` exactly `#/models/<Name>`, `description`, `format` (`uuid`,
+  `date-time`, `uri`), `minimum`/`maximum`, and `{}`. Unsupported keywords,
+  external refs, undeclared refs, tuple items, invalid model names and
+  generated-identifier collisions fail generation with named diagnostics.
+- Objects are emitted closed (`additionalProperties: false`) unless explicitly
+  opened. Optional and nullable remain distinct.
+- Projections: `contract.json` gains a sorted `models` object and per-operation
+  `output_schema` (both omitted when nothing is declared); unary MCP tools gain
+  a self-contained draft 2020-12 `outputSchema` with sorted `$defs` and
+  `#/$defs/` refs (undeclared tools and SSE are unchanged); the TypeScript
+  client emits named interfaces/aliases for reachable declared models and keeps
+  opaque aliases for undeclared output types, plus an `<Operation>Event` alias
+  for a declared SSE payload.
+- Adoption obligation: a consumer that declares `output_schema` must add a CI
+  truth test that validates a real serialized response value against the
+  emitted schema and fails on an undeclared extra field (closed object), a
+  missing required field, a wrong type or enum value, a nullability mismatch,
+  or an optional field serialized as `null`. A declaration without that test is
+  incomplete adoption.
+- Migration is opt-in per operation. Consumers pinned to an older tag keep
+  their generated code and behavior. No release, tag, publication, deployment
+  or consumer repin is authorized by this change.
+
 ## Direct Cargo consumers (git tag pin)
 
 ### Iris

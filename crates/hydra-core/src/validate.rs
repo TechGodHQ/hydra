@@ -6,11 +6,14 @@
 //! parameters, names must be collision-free, and surface allowlists must be
 //! self-consistent.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::Result;
+use serde_json::Value;
 
 use crate::{
-    ApiDefinition, GENERATED_HTTP_RESERVED_NAMES, HttpErrorFieldType, HttpMethod, Operation,
-    ParameterLocation, ParameterType, RUST_KEYWORDS, Surface,
+    ApiDefinition, GENERATED_HTTP_RESERVED_NAMES, HttpErrorFieldType, HttpMethod, ModelSchema,
+    Operation, ParameterLocation, ParameterType, RUST_KEYWORDS, Surface,
 };
 
 /// Validate semantic constraints that YAML parsing alone cannot enforce.
@@ -58,6 +61,7 @@ pub fn validate_definition(definition: &ApiDefinition) -> Result<()> {
         validate_operation_http_error_responses(operation)?;
     }
 
+    validate_models(definition)?;
     validate_http_error_module_names(definition)?;
     validate_ts_client_names(definition)?;
 
@@ -645,6 +649,492 @@ fn validate_operation_surfaces(operation: &Operation) -> Result<()> {
     Ok(())
 }
 
+/// Keywords accepted by the declared response-model subset.
+const MODEL_SCHEMA_KEYWORDS: &[&str] = &[
+    "$ref",
+    "additionalProperties",
+    "description",
+    "enum",
+    "format",
+    "items",
+    "maximum",
+    "minimum",
+    "properties",
+    "required",
+    "type",
+];
+
+/// JSON Schema type names accepted by the declared response-model subset.
+const MODEL_SCHEMA_TYPES: &[&str] = &[
+    "array", "boolean", "integer", "null", "number", "object", "string",
+];
+
+/// `format` annotations accepted by the declared response-model subset.
+const MODEL_SCHEMA_FORMATS: &[&str] = &["uuid", "date-time", "uri"];
+
+/// Validate declared response models and every operation's `output_schema`.
+///
+/// Model declarations are fail-closed: only the documented subset is
+/// accepted, every `$ref` must resolve inside `#/models/<Name>`, objects are
+/// closed unless explicitly opened, and model names cannot collide with a
+/// generated TypeScript identifier. Diagnostics always name the model and the
+/// JSON path of the offending schema node.
+fn validate_models(definition: &ApiDefinition) -> Result<()> {
+    for (name, schema) in &definition.models {
+        anyhow::ensure!(
+            is_model_name(name),
+            "model name must be a PascalCase identifier matching [A-Z][A-Za-z0-9_]*: {name}"
+        );
+        anyhow::ensure!(
+            schema.is_object(),
+            "model {name} must be a JSON object schema"
+        );
+        validate_model_schema_node(name, schema, "", &definition.models)?;
+    }
+
+    for operation in &definition.operations {
+        let Some(model_name) = &operation.output_schema else {
+            continue;
+        };
+        anyhow::ensure!(
+            is_model_name(model_name),
+            "operation {} output_schema must name a model with a PascalCase identifier: {model_name}",
+            operation.name
+        );
+        anyhow::ensure!(
+            definition.models.contains_key(model_name),
+            "operation {} output_schema names undeclared model: {model_name}",
+            operation.name
+        );
+        anyhow::ensure!(
+            !operation.is_raw_request(),
+            "operation {} declares output_schema but uses raw_request; raw operations have no JSON response schema",
+            operation.name
+        );
+        anyhow::ensure!(
+            !operation.is_raw_response(),
+            "operation {} declares output_schema but uses raw_response; raw byte responses have no JSON schema",
+            operation.name
+        );
+    }
+
+    validate_model_generated_identifier_collisions(definition)
+}
+
+/// Validate one schema node, carrying the model name and JSON path.
+fn validate_model_schema_node(
+    model_name: &str,
+    schema: &Value,
+    path: &str,
+    models: &BTreeMap<String, ModelSchema>,
+) -> Result<()> {
+    let Some(object) = schema.as_object() else {
+        anyhow::bail!(
+            "model {model_name} schema at {} must be a JSON object",
+            display_schema_path(path)
+        );
+    };
+    if object.is_empty() {
+        return Ok(());
+    }
+
+    for keyword in object.keys() {
+        anyhow::ensure!(
+            MODEL_SCHEMA_KEYWORDS.contains(&keyword.as_str()),
+            "model {model_name} uses unsupported keyword `{keyword}` at {}",
+            display_schema_path(path)
+        );
+    }
+
+    if let Some(reference) = object.get("$ref") {
+        validate_model_ref(model_name, reference, path, models)?;
+        anyhow::ensure!(
+            object.len() == 1 || (object.len() == 2 && object.contains_key("description")),
+            "model {model_name} $ref at {} may only be accompanied by `description`",
+            display_schema_path(path)
+        );
+        if let Some(description) = object.get("description") {
+            anyhow::ensure!(
+                description.is_string(),
+                "model {model_name} description at {} must be a string",
+                display_schema_path(path)
+            );
+        }
+        return Ok(());
+    }
+
+    let types = model_schema_types(model_name, object, path)?;
+    validate_model_object_keywords(model_name, object, types.as_ref(), path, models)?;
+    validate_model_value_keywords(model_name, object, types.as_ref(), path, models)
+}
+
+/// Validate object-structure keywords and their required declared type.
+fn validate_model_object_keywords(
+    model_name: &str,
+    object: &serde_json::Map<String, Value>,
+    types: Option<&BTreeSet<String>>,
+    path: &str,
+    models: &BTreeMap<String, ModelSchema>,
+) -> Result<()> {
+    if object.contains_key("properties")
+        || object.contains_key("required")
+        || object.contains_key("additionalProperties")
+    {
+        require_schema_type(model_name, types, path, "object", "an object schema")?;
+    }
+    if let Some(properties) = object.get("properties") {
+        let Some(properties) = properties.as_object() else {
+            anyhow::bail!(
+                "model {model_name} properties at {} must be an object",
+                display_schema_path(path)
+            );
+        };
+        for (property_name, property_schema) in properties {
+            anyhow::ensure!(
+                !property_name.is_empty(),
+                "model {model_name} declares an empty property name at {}",
+                display_schema_path(path)
+            );
+            let property_path =
+                format!("{path}/properties/{}", escape_pointer_token(property_name));
+            validate_model_schema_node(model_name, property_schema, &property_path, models)?;
+        }
+    }
+    if let Some(required) = object.get("required") {
+        let Some(required) = required.as_array() else {
+            anyhow::bail!(
+                "model {model_name} required at {} must be an array of property names",
+                display_schema_path(path)
+            );
+        };
+        let properties = object.get("properties").and_then(Value::as_object);
+        let mut seen = BTreeSet::new();
+        for entry in required {
+            let Some(required_name) = entry.as_str() else {
+                anyhow::bail!(
+                    "model {model_name} required at {} must contain only strings",
+                    display_schema_path(path)
+                );
+            };
+            anyhow::ensure!(
+                seen.insert(required_name),
+                "model {model_name} lists duplicate required property {required_name} at {}",
+                display_schema_path(path)
+            );
+            anyhow::ensure!(
+                properties.is_some_and(|properties| properties.contains_key(required_name)),
+                "model {model_name} requires undeclared property {required_name} at {}",
+                display_schema_path(path)
+            );
+        }
+    }
+    if let Some(additional) = object.get("additionalProperties") {
+        anyhow::ensure!(
+            additional.is_boolean(),
+            "model {model_name} additionalProperties at {} must be a boolean",
+            display_schema_path(path)
+        );
+    }
+    Ok(())
+}
+
+/// Validate value-structure keywords and their required declared types.
+fn validate_model_value_keywords(
+    model_name: &str,
+    object: &serde_json::Map<String, Value>,
+    types: Option<&BTreeSet<String>>,
+    path: &str,
+    models: &BTreeMap<String, ModelSchema>,
+) -> Result<()> {
+    if let Some(items) = object.get("items") {
+        require_schema_type(model_name, types, path, "array", "an array schema")?;
+        anyhow::ensure!(
+            items.is_object(),
+            "model {model_name} items at {} must be an object schema; tuple items are unsupported",
+            display_schema_path(path)
+        );
+        validate_model_schema_node(model_name, items, &format!("{path}/items"), models)?;
+    }
+    if types.is_some_and(|types| types.contains("array")) {
+        anyhow::ensure!(
+            object.contains_key("items"),
+            "model {model_name} array schema at {} must declare items",
+            display_schema_path(path)
+        );
+    }
+    if let Some(format) = object.get("format") {
+        require_schema_type(model_name, types, path, "string", "a string schema")?;
+        let Some(format) = format.as_str() else {
+            anyhow::bail!(
+                "model {model_name} format at {} must be a string",
+                display_schema_path(path)
+            );
+        };
+        anyhow::ensure!(
+            MODEL_SCHEMA_FORMATS.contains(&format),
+            "model {model_name} format at {} must be one of uuid, date-time, uri: {format}",
+            display_schema_path(path)
+        );
+    }
+    if let Some(description) = object.get("description") {
+        anyhow::ensure!(
+            description.is_string(),
+            "model {model_name} description at {} must be a string",
+            display_schema_path(path)
+        );
+    }
+    if let Some(enum_values) = object.get("enum") {
+        validate_model_enum(model_name, enum_values, types, path)?;
+    }
+    for bound in ["minimum", "maximum"] {
+        if let Some(value) = object.get(bound) {
+            anyhow::ensure!(
+                value.is_number(),
+                "model {model_name} {bound} at {} must be a number",
+                display_schema_path(path)
+            );
+            require_numeric_schema_type(model_name, types, path, bound)?;
+        }
+    }
+    if let (Some(minimum), Some(maximum)) = (
+        object.get("minimum").and_then(Value::as_f64),
+        object.get("maximum").and_then(Value::as_f64),
+    ) {
+        anyhow::ensure!(
+            minimum <= maximum,
+            "model {model_name} minimum at {} must not exceed maximum",
+            display_schema_path(path)
+        );
+    }
+    Ok(())
+}
+
+/// Validate the `type` keyword, returning the declared set when present.
+fn model_schema_types(
+    model_name: &str,
+    object: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<Option<BTreeSet<String>>> {
+    match object.get("type") {
+        None => Ok(None),
+        Some(Value::String(kind)) => {
+            validate_schema_type_name(model_name, kind, path)?;
+            Ok(Some(BTreeSet::from([kind.clone()])))
+        }
+        Some(Value::Array(kinds)) => {
+            anyhow::ensure!(
+                !kinds.is_empty(),
+                "model {model_name} type array at {} must not be empty",
+                display_schema_path(path)
+            );
+            let mut types = BTreeSet::new();
+            for kind in kinds {
+                let Some(kind) = kind.as_str() else {
+                    anyhow::bail!(
+                        "model {model_name} type array at {} must contain only strings",
+                        display_schema_path(path)
+                    );
+                };
+                validate_schema_type_name(model_name, kind, path)?;
+                anyhow::ensure!(
+                    types.insert(kind.to_owned()),
+                    "model {model_name} type array at {} lists duplicate type {kind}",
+                    display_schema_path(path)
+                );
+            }
+            Ok(Some(types))
+        }
+        Some(_) => anyhow::bail!(
+            "model {model_name} type at {} must be a string or an array of strings",
+            display_schema_path(path)
+        ),
+    }
+}
+
+fn validate_schema_type_name(model_name: &str, kind: &str, path: &str) -> Result<()> {
+    anyhow::ensure!(
+        MODEL_SCHEMA_TYPES.contains(&kind),
+        "model {model_name} uses unsupported JSON Schema type `{kind}` at {}",
+        display_schema_path(path)
+    );
+    Ok(())
+}
+
+/// Require the schema's declared types to include `required_type`.
+fn require_schema_type(
+    model_name: &str,
+    types: Option<&BTreeSet<String>>,
+    path: &str,
+    required_type: &str,
+    description: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        types.is_some_and(|types| types.contains(required_type)),
+        "model {model_name} keyword at {} requires {description} with type: {required_type}",
+        display_schema_path(path)
+    );
+    Ok(())
+}
+
+fn require_numeric_schema_type(
+    model_name: &str,
+    types: Option<&BTreeSet<String>>,
+    path: &str,
+    bound: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        types.is_some_and(|types| types.contains("integer") || types.contains("number")),
+        "model {model_name} {bound} at {} requires type: integer or number",
+        display_schema_path(path)
+    );
+    Ok(())
+}
+
+/// Validate an `enum` declaration: non-empty scalars consistent with `type`.
+fn validate_model_enum(
+    model_name: &str,
+    enum_values: &Value,
+    types: Option<&BTreeSet<String>>,
+    path: &str,
+) -> Result<()> {
+    let Some(enum_values) = enum_values.as_array() else {
+        anyhow::bail!(
+            "model {model_name} enum at {} must be a non-empty array",
+            display_schema_path(path)
+        );
+    };
+    anyhow::ensure!(
+        !enum_values.is_empty(),
+        "model {model_name} enum at {} must be a non-empty array",
+        display_schema_path(path)
+    );
+    let types = types.ok_or_else(|| {
+        anyhow::anyhow!(
+            "model {model_name} enum at {} requires an explicit type",
+            display_schema_path(path)
+        )
+    })?;
+    anyhow::ensure!(
+        types.iter().all(|kind| matches!(
+            kind.as_str(),
+            "string" | "integer" | "number" | "boolean" | "null"
+        )),
+        "model {model_name} enum at {} is only supported for scalar types",
+        display_schema_path(path)
+    );
+    for value in enum_values {
+        anyhow::ensure!(
+            matches!(
+                value,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+            ),
+            "model {model_name} enum at {} must contain only JSON scalars",
+            display_schema_path(path)
+        );
+        anyhow::ensure!(
+            enum_value_matches(value, types),
+            "model {model_name} enum value {value} at {} is inconsistent with its declared type",
+            display_schema_path(path)
+        );
+    }
+    Ok(())
+}
+
+fn enum_value_matches(value: &Value, types: &BTreeSet<String>) -> bool {
+    types.iter().any(|kind| match (kind.as_str(), value) {
+        ("string", Value::String(_))
+        | ("boolean", Value::Bool(_))
+        | ("null", Value::Null)
+        | ("number", Value::Number(_)) => true,
+        ("integer", Value::Number(number)) => {
+            number.as_f64().is_some_and(|number| number.fract() == 0.0)
+        }
+        _ => false,
+    })
+}
+
+fn validate_model_ref(
+    model_name: &str,
+    reference: &Value,
+    path: &str,
+    models: &BTreeMap<String, ModelSchema>,
+) -> Result<()> {
+    let Some(reference) = reference.as_str() else {
+        anyhow::bail!(
+            "model {model_name} $ref at {} must be a string",
+            display_schema_path(path)
+        );
+    };
+    let target = reference.strip_prefix("#/models/").unwrap_or_default();
+    anyhow::ensure!(
+        !target.is_empty() && !target.contains('/'),
+        "model {model_name} $ref at {} must be exactly #/models/<Name>: {reference}",
+        display_schema_path(path)
+    );
+    anyhow::ensure!(
+        is_model_name(target),
+        "model {model_name} $ref at {} names an invalid model identifier: {target}",
+        display_schema_path(path)
+    );
+    anyhow::ensure!(
+        models.contains_key(target),
+        "model {model_name} $ref at {} names undeclared model: {target}",
+        display_schema_path(path)
+    );
+    Ok(())
+}
+
+/// Reject model names that would collide with generated TypeScript identifiers.
+fn validate_model_generated_identifier_collisions(definition: &ApiDefinition) -> Result<()> {
+    if definition.models.is_empty() {
+        return Ok(());
+    }
+    let ts_operations: Vec<&Operation> = definition
+        .operations
+        .iter()
+        .filter(|operation| operation.generates_ts_client())
+        .collect();
+    let has_sse = ts_operations.iter().any(|operation| operation.is_sse());
+    let mut generated = BTreeSet::from([
+        "ApiError".to_owned(),
+        "ClientOptions".to_owned(),
+        "JsonValue".to_owned(),
+    ]);
+    if has_sse {
+        generated.insert("SseFrame".to_owned());
+        generated.insert("SseStream".to_owned());
+    }
+    for operation in &ts_operations {
+        let prefix = typescript_pascal_case(&operation.name);
+        for suffix in ["Params", "Result", "Event"] {
+            generated.insert(format!("{prefix}{suffix}"));
+        }
+    }
+    for name in definition.models.keys() {
+        anyhow::ensure!(
+            !generated.contains(name),
+            "model {name} collides with generated TypeScript identifier {name}"
+        );
+    }
+    Ok(())
+}
+
+fn is_model_name(value: &str) -> bool {
+    let mut characters = value.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase())
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn escape_pointer_token(value: &str) -> String {
+    value.replace('~', "~0").replace('/', "~1")
+}
+
+const fn display_schema_path(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
 /// Reject collisions in the TypeScript identifiers emitted for operations.
 ///
 /// Snake-case identifiers such as `foo_bar` and `foo__bar` are distinct in the
@@ -718,6 +1208,12 @@ fn validate_ts_client_names(definition: &ApiDefinition) -> Result<()> {
         collect_typescript_output_names(operation.output_type.trim(), &mut output_types);
     }
     for name in output_types {
+        // A declared model occupies its own name in the emitted type
+        // namespace; the output label resolves to that declaration rather
+        // than generating an opaque alias.
+        if definition.models.contains_key(&name) {
+            continue;
+        }
         anyhow::ensure!(
             types.insert(name.clone()),
             "output type {name} collides with a generated TypeScript identifier"
