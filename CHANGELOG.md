@@ -26,7 +26,8 @@ authorized by this section.
   read-only GET contract route read from one committed
   `generated/contract.json`; artifacts remain byte-identical when neither
   surface is set.
-- HYDRA-42 — generated HTTP handlers now reject undeclared inputs before the
+- #41 HYDRA-42 — `2356c77fc5cd83a027751a92ca0da84a2a313546`, generated HTTP
+  handlers now reject undeclared inputs before the
   consumer dispatch runs: an undeclared query key or top-level JSON body key
   returns `400` with `{"error":"undeclared input","operation":…,"location":…,"key":…,"declared":[…]}`
   on unary, raw-request and raw-response routes, including operations that
@@ -40,6 +41,18 @@ authorized by this section.
   declared inputs, including an omitted optional input, are unchanged; callers
   that send undeclared query keys, top-level body keys or MCP arguments will
   start receiving errors.
+- #43 HYDRA-43 — `7752c344a2257397cb759e8534ae329f409ee0db`, OpenSpec design
+  for declared operation response schemas: an optional top-level `models:` map
+  of named JSON Schema values and an optional per-operation `output_schema:`
+  reference, the documented JSON Schema subset with closed-by-default objects,
+  and the contract/MCP/TypeScript projections it specifies. Design documents
+  only; no crate, generated-artifact, version or dependency change.
+- #44 HYDRA-46 — `ba8e8b4f2928bb66422900707bc727a5fa367f46`, optional `models:`
+  map plus per-operation `output_schema:`, validation of the documented JSON
+  Schema subset with exact `#/models/<Name>` refs and closed-by-default
+  objects, the sorted `models` table in `contract.json`, self-contained MCP
+  `outputSchema` with sorted `$defs`, and named TypeScript model/result/event
+  types; undeclared projects regenerate byte-identically.
 
 ## v0.4.1 — 2026-12-17
 
