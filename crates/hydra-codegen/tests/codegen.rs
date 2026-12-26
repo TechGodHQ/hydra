@@ -2785,6 +2785,15 @@ models:
   ThreadList:
     type: array
     items: { $ref: "#/models/Thread" }
+  ThreadPage:
+    type: object
+    required: [items, next_cursor, status]
+    properties:
+      items:
+        type: array
+        items: { $ref: "#/models/Thread" }
+      next_cursor: { type: [string, "null"] }
+      status: { $ref: "#/models/Status" }
 operations:
   - name: list_threads
     description: List threads.
@@ -2793,6 +2802,14 @@ operations:
     read: true
     output_type: Vec<Thread>
     output_schema: ThreadList
+    parameters: []
+  - name: page_threads
+    description: Read one retained page of threads.
+    method: GET
+    path: /threads/page
+    read: true
+    output_type: RetainedPage<Thread>
+    output_schema: ThreadPage
     parameters: []
   - name: watch_threads
     description: Stream thread events.
@@ -2837,7 +2854,7 @@ fn declared_models_config() -> GenerateConfig {
 }
 
 #[test]
-fn declared_models_project_into_contract_and_mcp_output_schema() {
+fn declared_models_project_into_contract() {
     let definition = declared_models_definition();
     hydra_core::validate::validate_definition(&definition)
         .expect("declared-model definition validates");
@@ -2851,7 +2868,10 @@ fn declared_models_project_into_contract_and_mcp_output_schema() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(model_names, ["Contact", "Status", "Thread", "ThreadList"]);
+    assert_eq!(
+        model_names,
+        ["Contact", "Status", "Thread", "ThreadList", "ThreadPage"]
+    );
     assert_eq!(
         contract["models"]["Thread"]["additionalProperties"],
         serde_json::json!(false),
@@ -2873,6 +2893,11 @@ fn declared_models_project_into_contract_and_mcp_output_schema() {
         .find(|operation| operation["name"] == "list_threads")
         .unwrap();
     assert_eq!(list_threads["output_schema"], "ThreadList");
+    let page_threads = operations
+        .iter()
+        .find(|operation| operation["name"] == "page_threads")
+        .unwrap();
+    assert_eq!(page_threads["output_schema"], "ThreadPage");
     let delete_thread = operations
         .iter()
         .find(|operation| operation["name"] == "delete_thread")
@@ -2881,7 +2906,14 @@ fn declared_models_project_into_contract_and_mcp_output_schema() {
         delete_thread.get("output_schema").is_none(),
         "an undeclared operation must not gain an output_schema key"
     );
+}
 
+#[test]
+fn declared_models_project_into_mcp_output_schema() {
+    let definition = declared_models_definition();
+    hydra_core::validate::validate_definition(&definition)
+        .expect("declared-model definition validates");
+    let artifacts = generate_all(&definition, &declared_models_config());
     let mcp: serde_json::Value = serde_json::from_str(&artifacts.mcp_json).unwrap();
     let tools = mcp["tools"].as_array().unwrap();
     let thread_tool = tools
@@ -2908,6 +2940,23 @@ fn declared_models_project_into_contract_and_mcp_output_schema() {
     assert_eq!(defs["ThreadList"]["items"]["$ref"], "#/$defs/Thread");
     assert_eq!(defs["Thread"]["additionalProperties"], false);
     assert_eq!(defs["Contact"]["additionalProperties"], false);
+    let page_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "page_threads")
+        .unwrap();
+    let page_schema = &page_tool["outputSchema"];
+    assert_eq!(page_schema["$ref"], "#/$defs/ThreadPage");
+    let page_defs = page_schema["$defs"].as_object().unwrap();
+    let page_def_names: Vec<&str> = page_defs.keys().map(String::as_str).collect();
+    assert_eq!(
+        page_def_names,
+        ["Contact", "Status", "Thread", "ThreadPage"],
+        "wrapper composition must embed the full sorted reference closure"
+    );
+    assert_eq!(
+        page_defs["ThreadPage"]["properties"]["items"]["items"]["$ref"],
+        "#/$defs/Thread"
+    );
     let audit_tool = tools
         .iter()
         .find(|tool| tool["name"] == "list_audit")
@@ -2941,7 +2990,10 @@ fn declared_models_project_named_typescript_declarations() {
     let list = ts
         .find("export type ThreadList = Thread[];")
         .expect("ThreadList alias");
-    assert!(contact < status && status < thread && thread < list);
+    let page = ts
+        .find("export interface ThreadPage {")
+        .expect("ThreadPage interface");
+    assert!(contact < status && status < thread && thread < list && list < page);
     assert!(ts.contains("provider_instance?: string;"));
     assert!(ts.contains("display_name: string | null;"));
     assert!(ts.contains("metadata: JsonValue;"));
@@ -2951,6 +3003,7 @@ fn declared_models_project_named_typescript_declarations() {
     assert!(ts.contains("extra?: { note?: string };"));
     assert!(ts.contains("extra_map?: { label?: string; [key: string]: unknown };"));
     assert!(ts.contains("export type ListThreadsResult = ThreadList;"));
+    assert!(ts.contains("export type PageThreadsResult = ThreadPage;"));
     assert!(ts.contains("export type WatchThreadsEvent = Thread;"));
     assert!(ts.contains("AsyncIterable<SseFrame>"));
     assert!(ts.contains("export type AuditEntry = Record<string, unknown>;"));
