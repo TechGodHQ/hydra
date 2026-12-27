@@ -606,15 +606,33 @@ the serde default `super::execute_generated_raw_response`.
 
 ## Releases & versioning
 
-**Status: [v0.4.0](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.0) is
-published.** Its signed annotated tag object is `6a71c642df1b07f8d9ba8596c36c8b36413fe269`
+**Status: [v0.4.2](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.2) is
+published.** Its signed annotated tag object is `027388a07d8965b7586803b5756a1f1eaa473199`
 and peels to the exact release target
-`add5eb52d5629ad6061b383c3c35caeb65208524`; all six workspace packages are
-aligned with `0.4.0`. The public release is non-draft, non-prerelease and the
+`98995568fc7e80c54f82d8e4c95ad6fce9681ac8`; all six workspace packages are
+aligned with `0.4.2`. The public release is non-draft, non-prerelease and the
 latest release. Hydra is **not** published to crates.io or npm. Per-release
 contents with exact merge commits live in [CHANGELOG.md](CHANGELOG.md); the
 per-repository consumer and `Operation`/`GenerateConfig` literal inventory is in
 [docs/consumer-compatibility.md](docs/consumer-compatibility.md).
+
+### v0.4.2 release contents
+
+The `v0.4.2` release adds the opt-in generated `describe` contract surfaces, the
+declared-input rejection in generated HTTP handlers, and the optional declared
+operation response schemas, plus the TypeScript fixture dependency bump. Its
+exact merged inputs are:
+
+- #39 HYDRA-40 — `d69d2582a659547634040a2320d106f85b6b25ee`, TypeScript
+  fixture devDependency aligned with the Node 22 lockfile.
+- #40 HYDRA-41 — `d644b00c1ec5f995a8ea081ff69e43a04792c5bf`, opt-in generated
+  `describe` CLI subcommand and read-only contract route.
+- #41 HYDRA-42 — `2356c77fc5cd83a027751a92ca0da84a2a313546`, generated HTTP
+  handlers reject undeclared inputs before dispatch.
+- #43 HYDRA-43 — `7752c344a2257397cb759e8534ae329f409ee0db`, OpenSpec design
+  for declared operation response schemas (documents only).
+- #44 HYDRA-46 — `ba8e8b4f2928bb66422900707bc727a5fa367f46`, optional
+  `models:`/`output_schema:` declarations and their generated projections.
 
 ### v0.4.0 release contents
 

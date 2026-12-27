@@ -11,12 +11,30 @@ immutable signed tag. Consumers pin git tags, not registry versions.
 See [`docs/consumer-compatibility.md`](docs/consumer-compatibility.md) for the
 per-repository consumer and `Operation`/`GenerateConfig` literal inventory.
 
-## v0.4.2 — unreleased (prepared, not authorized)
+## Unreleased
 
-Changes merged to `main` after the `v0.4.1` release target
-(`6e9f88371221836c3a0c581a95b6dca9ec17e5f9`). The `0.4.2` label is preparation
-only: no `v0.4.2` tag, GitHub release or consumer pin exists, and none is
-authorized by this section.
+Changes merged to `main` after the `v0.4.2` release target
+(`98995568fc7e80c54f82d8e4c95ad6fce9681ac8`).
+
+- #46 HYDRA-47 — `4a5b3a0a49bf86a47f0a8eb706b9102e9d603b0f`, opt-in typed
+  request-context seam for generated HTTP handlers: a defaulted
+  `GenerateConfig.request_context` table declares an explicit operation set or
+  project-wide scope plus a consumer-owned context type, request-parts
+  extractor and typed rejection mapper. Opted-in handlers extract the context
+  from request parts before the body-consuming extractor and pass
+  `Option<&Context>` as a separate dispatch argument; a typed rejection takes
+  the consumer-mapped response path with no dispatch call. `examples/notes`
+  opts in `create_note` and `ingest_batch`. Definitions and configs without the
+  table regenerate byte-identically.
+
+## v0.4.2 — 2026-12-26
+
+Released 2026-12-26T23:48:26Z UTC as
+[Hydra v0.4.2](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.2) (public,
+non-draft, non-prerelease). Signed annotated tag object
+`027388a07d8965b7586803b5756a1f1eaa473199` peels to the exact release target
+`98995568fc7e80c54f82d8e4c95ad6fce9681ac8` (#45); all six workspace packages
+report `0.4.2` at that target. Not published to crates.io or npm.
 
 - #39 HYDRA-40 — `d69d2582a659547634040a2320d106f85b6b25ee`,
   `examples/ts-client` TypeScript devDependency 5.9.2 → 7.1.2 with a Node 22
@@ -53,15 +71,6 @@ authorized by this section.
   objects, the sorted `models` table in `contract.json`, self-contained MCP
   `outputSchema` with sorted `$defs`, and named TypeScript model/result/event
   types; undeclared projects regenerate byte-identically.
-- HYDRA-47 — opt-in typed request-context seam for generated HTTP handlers: a
-  defaulted `GenerateConfig.request_context` table declares an explicit
-  operation set or project-wide scope plus a consumer-owned context type,
-  request-parts extractor and typed rejection mapper. Opted-in handlers
-  extract the context from request parts before the body-consuming extractor
-  and pass `Option<&Context>` as a separate dispatch argument; a typed
-  rejection takes the consumer-mapped response path with no dispatch call.
-  `examples/notes` opts in `create_note` and `ingest_batch`. Definitions and
-  configs without the table regenerate byte-identically.
 
 ## v0.4.1 — 2026-12-17
 
