@@ -624,6 +624,14 @@ the serde default `super::execute_generated_raw_response`.
 - **Selective projection** via `surfaces: [http, mcp]` allowlists, with CLI
   command renames (`cli_command:`) when the public name should differ.
 
+## Toolchain
+
+Contributor gates and CI run the same pinned Rust channel, declared in
+`rust-toolchain.toml` — the single source of truth. `rustup` selects that
+channel automatically for every command in this repository, and CI installs
+the same toolchain, failing its guard step if the installed compiler diverges
+from the file.
+
 ## Releases & versioning
 
 **Status: [v0.4.2](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.2) is
