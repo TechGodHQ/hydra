@@ -1571,7 +1571,7 @@ async fn legacy_notifications_are_acknowledged_without_a_body_or_session() {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert!(bytes.is_empty());
+    assert_eq!(bytes, axum::body::Bytes::new());
 }
 
 #[tokio::test]

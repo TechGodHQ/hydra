@@ -127,7 +127,7 @@ async fn claude_style_initialize_list_and_call_succeed_over_real_loopback() {
     )
     .await;
     assert_eq!(status, 202);
-    assert!(body.is_empty());
+    assert_eq!(body, [] as [u8; 0]);
 
     // 3. tools/list needs neither 2026 metadata nor Mcp-Method.
     let (status, _, body) = post(
