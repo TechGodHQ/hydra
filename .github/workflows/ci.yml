@@ -16,7 +16,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Verify installed Rust matches rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          installed="$(rustc --version | awk '{print $2}')"
+          if [ "$installed" != "$channel" ]; then
+            echo "rustc $installed does not match rust-toolchain.toml channel $channel" >&2
+            exit 1
+          fi
+          echo "rustc $installed matches rust-toolchain.toml channel $channel"
 
       - uses: Swatinem/rust-cache@v2
 
@@ -58,7 +70,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
+
+      - name: Verify installed Rust matches rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          installed="$(rustc --version | awk '{print $2}')"
+          if [ "$installed" != "$channel" ]; then
+            echo "rustc $installed does not match rust-toolchain.toml channel $channel" >&2
+            exit 1
+          fi
+          echo "rustc $installed matches rust-toolchain.toml channel $channel"
 
       - uses: Swatinem/rust-cache@v2
 
