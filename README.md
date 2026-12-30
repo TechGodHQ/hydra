@@ -37,7 +37,9 @@ inference — everything is declared**.
   newline-delimited) you hand your generated tool schemas and one dispatch
   closure.
 - `hydra-mcp-http` — a reusable, stateless MCP Streamable HTTP server for the
-  `2026-07-28` profile. It validates explicit per-request metadata, mirrored
+  `2026-07-28` profile, plus a JSON-only compatibility lane for clients that
+  open with the legacy `initialize` handshake (`2025-11-25`, `2025-06-18`,
+  `2025-03-26`). It validates explicit per-request metadata, mirrored
   method/name headers, and an explicit Origin policy, then calls one
   consumer-owned async dispatch closure.
 - `examples/notes` — a complete four-surface project. Copy it as a template.
@@ -111,19 +113,37 @@ A current-protocol client sends one JSON-RPC request per POST with:
 
 `tools/call` additionally mirrors `params.name` through `Mcp-Name`. Names that
 cannot be represented as a safe plain header use the MCP Base64 sentinel form
-`=?base64?{value}?=`. The runtime validates the generated tool manifest at
-construction, preserves its exact order and objects for `tools/list`, and
-rejects unsupported `x-mcp-header` annotations rather than advertising a
-contract it cannot validate.
+`=?base64?{value}?=`. At `2026-07-28`, `server/discover` and `tools/list`
+results carry the required `ttlMs` and `cacheScope: "public"` caching hints.
+The runtime validates the generated tool manifest at construction, preserves
+its exact order and objects for `tools/list`, and rejects unsupported
+`x-mcp-header` annotations rather than advertising a contract it cannot
+validate.
+
+A client that opens with the legacy `initialize` handshake (notably Claude's
+connector setup) is served by the same router without per-request
+`io.modelcontextprotocol/protocolVersion` metadata. A request is treated as
+legacy-framed when its body has no such metadata and the
+`MCP-Protocol-Version` header either names `2025-11-25`, `2025-06-18` or
+`2025-03-26`, or is absent on `initialize`. Legacy answers are JSON-only
+(`application/json`, never `text/event-stream`): `initialize` echoes a
+supported requested version (falling back to `2025-11-25`) with the tools
+capability and server identity, notifications return `202` with no body,
+`ping` returns `{}`, and `tools/list`/`tools/call` work without the modern
+metadata or the `Mcp-Method`/`Mcp-Name` mirrors. `structuredContent` is
+included only for object results, because older clients reject arrays there;
+the text block always carries the value. No session id is created.
 
 The default `OriginPolicy::RejectPresented` permits non-browser clients that
 omit `Origin` and rejects every presented Origin. Hosts that deliberately need
 browser-origin validation must provide a finite `OriginPolicy::AllowExact`
 list and own any separately reviewed CORS or Private Network Access layer.
 This runtime emits no CORS/PNA headers, handles no `OPTIONS` preflights, does
-not create sessions or `Mcp-Session-Id` headers, has no GET stream, and does
-not downgrade to the legacy `initialize` protocol. It also never binds a
-listener, chooses a mount path, or implements consumer operation semantics.
+not create sessions or `Mcp-Session-Id` headers, and has no GET stream. Its
+legacy `initialize` lane is compatibility only: it answers over
+`application/json`, never adds `text/event-stream` responses, and does not
+implement the older HTTP+SSE transport. It also never binds a listener,
+chooses a mount path, or implements consumer operation semantics.
 
 The reproducible reference checks are:
 

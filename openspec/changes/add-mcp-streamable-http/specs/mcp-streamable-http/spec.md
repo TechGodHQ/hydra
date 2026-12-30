@@ -26,21 +26,33 @@ paths, operation behavior, headers, or origins from tool names or request data.
 - **AND** the runtime SHALL not reconstruct schemas or infer parameter
   locations.
 
+#### Scenario: cacheable modern results carry caching hints
+
+- **WHEN** a modern client sends `server/discover` or `tools/list` at
+  `2026-07-28`
+- **THEN** each result SHALL include a non-negative integer `ttlMs`
+- **AND** a `cacheScope` of `"public"` because the generated tool list is
+  identical for every caller.
+
 ### Requirement: the HTTP endpoint validates current Streamable HTTP requests
 
 The runtime SHALL accept only POST requests carrying one JSON-RPC 2.0 request.
 It SHALL validate a present Origin before request decoding, require JSON content
 and both JSON/SSE response media types, and validate per-request protocol
-metadata. It SHALL support only `2026-07-28` and SHALL require
-`MCP-Protocol-Version`, `Mcp-Method`, and, for `tools/call`, `Mcp-Name` headers
-to agree with their request-body values.
+metadata for modernly framed requests. It SHALL serve `2026-07-28` and SHALL
+require `MCP-Protocol-Version`, `Mcp-Method`, and, for `tools/call`,
+`Mcp-Name` headers to agree with their request-body values on modernly framed
+requests. It SHALL also serve a JSON-only legacy `initialize` compatibility
+lane for `2025-11-25`, `2025-06-18`, and `2025-03-26` without the modern
+metadata or mirror headers.
 
 #### Scenario: valid modern discovery succeeds without a session
 
 - **WHEN** a client POSTs `server/discover` with matching `2026-07-28` body
   metadata and required HTTP headers
 - **THEN** the server SHALL return a JSON-RPC complete result naming
-  `2026-07-28`, the tools capability, and configured server identity
+  `2026-07-28`, the tools capability, configured server identity, and the
+  required `ttlMs` and `cacheScope` caching hints
 - **AND** the response SHALL not mint or echo a protocol session identifier.
 
 #### Scenario: a mismatched mirrored header is rejected
@@ -73,12 +85,39 @@ to agree with their request-body values.
 - **AND** an exact Origin allowlist SHALL remain inbound request validation,
   not an implicit browser-authorization policy.
 
-### Requirement: the runtime remains stateless and does not emulate legacy transport
+### Requirement: the runtime remains stateless and serves legacy initialize without legacy sessions
 
-The runtime SHALL not implement protocol-level initialization, sessions,
-standalone GET streams, DELETE session termination, or resumption through
-`Last-Event-ID`. It MAY return a single JSON object for all supported unary
-requests.
+The runtime SHALL not create protocol sessions, standalone GET streams, DELETE
+session termination, or resumption through `Last-Event-ID`. It SHALL answer the
+legacy `initialize` handshake for `2025-11-25`, `2025-06-18`, and `2025-03-26`
+over `application/json` only; no `text/event-stream` response is added on that
+lane. It MAY return a single JSON object for all supported unary requests.
+
+A request is legacy-framed when its body carries no
+`io.modelcontextprotocol/protocolVersion` metadata and either the
+`MCP-Protocol-Version` header names one of those three revisions, or the
+header is absent on `initialize`.
+
+#### Scenario: a legacy client opens with initialize
+
+- **WHEN** a request has no `io.modelcontextprotocol/protocolVersion` metadata,
+  no `MCP-Protocol-Version` header, and method `initialize`
+- **THEN** the runtime SHALL return a JSON result echoing a requested supported
+  version from `2025-11-25`, `2025-06-18`, and `2025-03-26` (falling back to
+  `2025-11-25`), with the tools capability and configured server identity
+- **AND** it SHALL not mint or echo a protocol session identifier.
+
+#### Scenario: legacy notifications, ping, list, and call stay stateless
+
+- **WHEN** a legacy-framed JSON-RPC notification is sent
+- **THEN** the runtime SHALL return HTTP 202 with no body
+- **WHEN** a legacy-framed `ping`, `tools/list`, or declared `tools/call` is
+  sent
+- **THEN** it SHALL be served through the same dispatch boundary without the
+  modern metadata, `Mcp-Method`, or `Mcp-Name` requirements
+- **AND** a legacy `tools/call` result SHALL include `structuredContent` only
+  when the dispatched value is an object, with the text block always carrying
+  the value.
 
 #### Scenario: legacy transport methods do not gain accidental support
 

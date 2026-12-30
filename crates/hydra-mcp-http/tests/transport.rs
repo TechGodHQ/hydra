@@ -6,7 +6,9 @@ use axum::{
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hydra_mcp_http::{OriginPolicy, PROTOCOL_VERSION, ServerConfig, router};
+use hydra_mcp_http::{
+    LEGACY_PROTOCOL_VERSIONS, OriginPolicy, PROTOCOL_VERSION, ServerConfig, router,
+};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
@@ -1477,4 +1479,236 @@ async fn undeclared_arguments_are_rejected_before_dispatch_for_closed_schemas() 
         2,
         "open schema still dispatches"
     );
+}
+
+fn legacy_request(method: &str, id: u64, params: &Value, header: Option<&str>) -> Request<Body> {
+    let mut builder = Request::post("/")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(header) = header {
+        builder = builder.header("MCP-Protocol-Version", header);
+    }
+    builder
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_initialize_negotiates_the_three_served_versions_without_a_session() {
+    let app = router(config(manifest("echo")), |_, _| async { Ok(json!(null)) }).unwrap();
+
+    for (index, version) in LEGACY_PROTOCOL_VERSIONS.iter().enumerate() {
+        // Claude's connector opening sends no MCP-Protocol-Version header at
+        // all; later requests name the negotiated revision in the header.
+        let header = if index == 0 { None } else { Some(*version) };
+        let request = legacy_request(
+            "initialize",
+            1,
+            &json!({
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": { "name": "claude", "version": "fixture" }
+            }),
+            header,
+        );
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{version}");
+        assert!(
+            response.headers().get("Mcp-Session-Id").is_none(),
+            "{version}"
+        );
+        let body = json_body(response).await;
+        assert_eq!(body["result"]["protocolVersion"], *version);
+        assert_eq!(body["result"]["capabilities"]["tools"], json!({}));
+        assert_eq!(
+            body["result"]["serverInfo"],
+            json!({ "name": "fixture", "version": "1.2.3" })
+        );
+        assert!(body["result"].get("resultType").is_none(), "{version}");
+        assert!(body["result"].get("ttlMs").is_none(), "{version}");
+    }
+
+    let unsupported = legacy_request(
+        "initialize",
+        2,
+        &json!({ "protocolVersion": "2024-11-05", "capabilities": {} }),
+        None,
+    );
+    let body = json_body(app.oneshot(unsupported).await.unwrap()).await;
+    assert_eq!(
+        body["result"]["protocolVersion"],
+        LEGACY_PROTOCOL_VERSIONS[0]
+    );
+}
+
+#[tokio::test]
+async fn legacy_notifications_are_acknowledged_without_a_body_or_session() {
+    let app = router(config(manifest("echo")), |_, _| async { Ok(json!(null)) }).unwrap();
+    let request = Request::post("/")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", LEGACY_PROTOCOL_VERSIONS[0])
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(response.headers().get("Mcp-Session-Id").is_none());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes, axum::body::Bytes::new());
+}
+
+#[tokio::test]
+async fn legacy_ping_list_and_call_work_without_modern_metadata_or_headers() {
+    let tools = manifest("echo");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_for_dispatch = calls.clone();
+    let app = router(config(tools.clone()), move |name, arguments| {
+        let calls = calls_for_dispatch.clone();
+        async move {
+            calls.lock().unwrap().push((name, arguments));
+            Ok(json!({ "answer": 42 }))
+        }
+    })
+    .unwrap();
+
+    let ping = app
+        .clone()
+        .oneshot(legacy_request(
+            "ping",
+            1,
+            &json!({}),
+            Some(LEGACY_PROTOCOL_VERSIONS[0]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ping.status(), StatusCode::OK);
+    assert_eq!(json_body(ping).await["result"], json!({}));
+
+    let list = app
+        .clone()
+        .oneshot(legacy_request(
+            "tools/list",
+            2,
+            &json!({}),
+            Some(LEGACY_PROTOCOL_VERSIONS[1]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_body = json_body(list).await;
+    assert_eq!(list_body["result"]["tools"], tools);
+    assert!(list_body["result"].get("resultType").is_none());
+    assert!(list_body["result"].get("ttlMs").is_none());
+    assert!(list_body["result"].get("cacheScope").is_none());
+
+    let call = app
+        .oneshot(legacy_request(
+            "tools/call",
+            3,
+            &json!({ "name": "echo", "arguments": { "value": "hello" } }),
+            Some(LEGACY_PROTOCOL_VERSIONS[2]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(call.status(), StatusCode::OK);
+    let call_body = json_body(call).await;
+    assert_eq!(
+        call_body["result"]["structuredContent"],
+        json!({ "answer": 42 })
+    );
+    assert_eq!(call_body["result"]["content"][0]["text"], "{\"answer\":42}");
+    assert!(call_body["result"].get("resultType").is_none());
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[("echo".to_owned(), json!({ "value": "hello" }))]
+    );
+}
+
+#[tokio::test]
+async fn legacy_tool_results_only_carry_object_structured_content() {
+    let array_app = router(config(manifest("echo")), |_, _| async {
+        Ok(json!([{ "id": "task-1" }, { "id": "task-2" }]))
+    })
+    .unwrap();
+    let legacy_call = legacy_request(
+        "tools/call",
+        1,
+        &json!({ "name": "echo", "arguments": {} }),
+        Some(LEGACY_PROTOCOL_VERSIONS[0]),
+    );
+    let body = json_body(array_app.oneshot(legacy_call).await.unwrap()).await;
+    assert!(body["result"].get("structuredContent").is_none());
+    assert_eq!(
+        body["result"]["content"][0]["text"],
+        "[{\"id\":\"task-1\"},{\"id\":\"task-2\"}]"
+    );
+
+    // A modernly framed call keeps its unconditional structuredContent.
+    let modern_app = router(config(manifest("echo")), |_, _| async {
+        Ok(json!([{ "id": "task-1" }]))
+    })
+    .unwrap();
+    let mut call_params = params();
+    call_params["name"] = json!("echo");
+    call_params["arguments"] = json!({});
+    let mut modern = request("tools/call", 2, &call_params);
+    modern
+        .headers_mut()
+        .insert("Mcp-Name", HeaderValue::from_static("echo"));
+    let body = json_body(modern_app.oneshot(modern).await.unwrap()).await;
+    assert_eq!(
+        body["result"]["structuredContent"],
+        json!([{ "id": "task-1" }])
+    );
+}
+
+#[tokio::test]
+async fn modern_framing_still_wins_when_2026_metadata_is_present() {
+    let app = router(config(manifest("echo")), |_, _| async { Ok(json!(null)) }).unwrap();
+    let mut request = request("initialize", 1, &params());
+    request.headers_mut().insert(
+        "MCP-Protocol-Version",
+        HeaderValue::from_static(LEGACY_PROTOCOL_VERSIONS[0]),
+    );
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await;
+    assert_eq!(body["error"]["code"], -32020);
+    assert_eq!(body["error"]["message"], "HeaderMismatch");
+}
+
+#[tokio::test]
+async fn modern_cacheable_results_carry_required_caching_hints() {
+    let app = router(config(manifest("echo")), |_, _| async { Ok(json!(null)) }).unwrap();
+    for (method, id) in [("server/discover", 1_u64), ("tools/list", 2)] {
+        let response = app
+            .clone()
+            .oneshot(request(method, id, &params()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{method}");
+        let body = json_body(response).await;
+        let ttl = body["result"]["ttlMs"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{method}: ttlMs must be a non-negative integer"));
+        assert!(ttl < u64::MAX, "{method}");
+        assert_eq!(body["result"]["cacheScope"], "public", "{method}");
+    }
 }
