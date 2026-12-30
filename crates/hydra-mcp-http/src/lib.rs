@@ -30,6 +30,16 @@ use thiserror::Error;
 /// MCP protocol revision implemented by this transport.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
+/// Legacy handshake revisions accepted when a client opens with `initialize`
+/// instead of per-request `2026-07-28` metadata.
+pub const LEGACY_PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// Caching hint required on cacheable `2026-07-28` results. The manifest is
+/// immutable for the lifetime of the router, so the answer is immediately
+/// stale-safe: clients may re-fetch on every use.
+const CACHE_TTL_MS: u64 = 0;
+/// The tool list is identical for every caller, so it may be shared.
+const CACHE_SCOPE: &str = "public";
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const HEADER_MISMATCH_CODE: i64 = -32020;
 const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
@@ -190,8 +200,8 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request<
 }
 
 async fn process_request(state: &ServerState, headers: &HeaderMap, request: Value) -> Response {
-    let parsed = match parse_request(&request) {
-        Ok(parsed) => parsed,
+    let envelope = match parse_envelope(&request) {
+        Ok(envelope) => envelope,
         Err(error) => {
             return rpc_error(
                 error.id,
@@ -202,12 +212,119 @@ async fn process_request(state: &ServerState, headers: &HeaderMap, request: Valu
             );
         }
     };
-    let ParsedRequest {
-        id,
-        method,
-        params,
-        body_version,
-    } = parsed;
+
+    let body_version = envelope
+        .params
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("_meta"))
+        .and_then(Value::as_object)
+        .and_then(|metadata| metadata.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str);
+    if is_legacy_framed(headers, &envelope, body_version) {
+        return handle_legacy_request(state, envelope).await;
+    }
+    handle_modern_request(state, headers, envelope).await
+}
+
+/// A legacy-framed request carries no `io.modelcontextprotocol/protocolVersion`
+/// body metadata and either names one of [`LEGACY_PROTOCOL_VERSIONS`] in the
+/// `MCP-Protocol-Version` header or omits that header on `initialize`.
+fn is_legacy_framed(
+    headers: &HeaderMap,
+    envelope: &RequestEnvelope<'_>,
+    body_version: Option<&str>,
+) -> bool {
+    if body_version.is_some() {
+        return false;
+    }
+    if let Some(header_version) = plain_header(headers, "MCP-Protocol-Version") {
+        return LEGACY_PROTOCOL_VERSIONS.contains(&header_version);
+    }
+    envelope.method == "initialize" && !headers.contains_key("MCP-Protocol-Version")
+}
+
+struct CallError {
+    id: Value,
+    status: StatusCode,
+    code: i64,
+    message: String,
+}
+
+impl CallError {
+    fn bad_request(id: &Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            id: id.clone(),
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        rpc_error(self.id, self.status, self.code, &self.message, None)
+    }
+}
+
+fn modern_metadata<'a>(
+    id: &Value,
+    params: Option<&'a Value>,
+) -> Result<(&'a Map<String, Value>, &'a str), CallError> {
+    let Some(params) = params.and_then(Value::as_object) else {
+        return Err(CallError::bad_request(
+            id,
+            -32600,
+            "Request metadata is required",
+        ));
+    };
+    let Some(metadata) = params.get("_meta").and_then(Value::as_object) else {
+        return Err(CallError::bad_request(
+            id,
+            -32600,
+            "Request metadata is required",
+        ));
+    };
+    let Some(body_version) = metadata
+        .get("io.modelcontextprotocol/protocolVersion")
+        .and_then(Value::as_str)
+    else {
+        return Err(CallError::bad_request(
+            id,
+            -32600,
+            "Request protocol metadata is required",
+        ));
+    };
+    if !metadata
+        .get("io.modelcontextprotocol/clientCapabilities")
+        .is_some_and(Value::is_object)
+    {
+        return Err(CallError::bad_request(
+            id,
+            -32600,
+            "Request client capabilities are required",
+        ));
+    }
+    Ok((params, body_version))
+}
+
+async fn handle_modern_request(
+    state: &ServerState,
+    headers: &HeaderMap,
+    envelope: RequestEnvelope<'_>,
+) -> Response {
+    let RequestEnvelope { id, method, params } = envelope;
+    let Some(id) = id else {
+        return rpc_error(
+            Value::Null,
+            StatusCode::BAD_REQUEST,
+            -32600,
+            "Invalid JSON-RPC request",
+            None,
+        );
+    };
+    let (params, body_version) = match modern_metadata(&id, params) {
+        Ok(parts) => parts,
+        Err(error) => return error.into_response(),
+    };
     let Some(header_version) = plain_header(headers, "MCP-Protocol-Version") else {
         return header_mismatch(id);
     };
@@ -236,6 +353,8 @@ async fn process_request(state: &ServerState, headers: &HeaderMap, request: Valu
                 "resultType": "complete",
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": { "tools": {} },
+                "ttlMs": CACHE_TTL_MS,
+                "cacheScope": CACHE_SCOPE,
                 "_meta": {
                     "io.modelcontextprotocol/serverInfo": {
                         "name": state.server_name,
@@ -247,7 +366,12 @@ async fn process_request(state: &ServerState, headers: &HeaderMap, request: Valu
         }
         "tools/list" => success_response(
             id,
-            json!({ "resultType": "complete", "tools": state.tools }),
+            json!({
+                "resultType": "complete",
+                "tools": state.tools,
+                "ttlMs": CACHE_TTL_MS,
+                "cacheScope": CACHE_SCOPE,
+            }),
         ),
         "tools/call" => handle_tool_call(state, headers, id, params).await,
         _ => rpc_error(
@@ -260,11 +384,11 @@ async fn process_request(state: &ServerState, headers: &HeaderMap, request: Valu
     }
 }
 
-struct ParsedRequest<'a> {
-    id: Value,
+struct RequestEnvelope<'a> {
+    /// `None` means the message is a JSON-RPC notification.
+    id: Option<Value>,
     method: &'a str,
-    params: &'a Map<String, Value>,
-    body_version: &'a str,
+    params: Option<&'a Value>,
 }
 
 struct RequestError {
@@ -272,7 +396,7 @@ struct RequestError {
     message: &'static str,
 }
 
-fn parse_request(request: &Value) -> Result<ParsedRequest<'_>, RequestError> {
+fn parse_envelope(request: &Value) -> Result<RequestEnvelope<'_>, RequestError> {
     let Some(object) = request.as_object() else {
         return Err(RequestError {
             id: Value::Null,
@@ -280,66 +404,88 @@ fn parse_request(request: &Value) -> Result<ParsedRequest<'_>, RequestError> {
         });
     };
     let raw_id = object.get("id");
-    let id = raw_id
-        .filter(|value| is_valid_request_id(value))
-        .cloned()
-        .unwrap_or(Value::Null);
-    if raw_id.is_none_or(|value| !is_valid_request_id(value))
-        || object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-    {
+    let id = match raw_id {
+        None => None,
+        Some(value) if is_valid_request_id(value) => Some(value.clone()),
+        Some(_) => {
+            return Err(RequestError {
+                id: Value::Null,
+                message: "Invalid JSON-RPC request",
+            });
+        }
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(RequestError {
-            id,
+            id: id.unwrap_or(Value::Null),
             message: "Invalid JSON-RPC request",
         });
     }
     let Some(method) = object.get("method").and_then(Value::as_str) else {
         return Err(RequestError {
-            id,
+            id: id.unwrap_or(Value::Null),
             message: "Invalid JSON-RPC request",
         });
     };
     if method.chars().any(char::is_control) {
         return Err(RequestError {
-            id,
+            id: id.unwrap_or(Value::Null),
             message: "Invalid JSON-RPC request",
         });
     }
-    let Some(params) = object.get("params").and_then(Value::as_object) else {
-        return Err(RequestError {
-            id,
-            message: "Request metadata is required",
-        });
-    };
-    let Some(metadata) = params.get("_meta").and_then(Value::as_object) else {
-        return Err(RequestError {
-            id,
-            message: "Request metadata is required",
-        });
-    };
-    let Some(body_version) = metadata
-        .get("io.modelcontextprotocol/protocolVersion")
-        .and_then(Value::as_str)
-    else {
-        return Err(RequestError {
-            id,
-            message: "Request protocol metadata is required",
-        });
-    };
-    if !metadata
-        .get("io.modelcontextprotocol/clientCapabilities")
-        .is_some_and(Value::is_object)
-    {
-        return Err(RequestError {
-            id,
-            message: "Request client capabilities are required",
-        });
-    }
-    Ok(ParsedRequest {
+    Ok(RequestEnvelope {
         id,
         method,
-        params,
-        body_version,
+        params: object.get("params"),
     })
+}
+
+async fn handle_legacy_request(state: &ServerState, envelope: RequestEnvelope<'_>) -> Response {
+    let RequestEnvelope { id, method, params } = envelope;
+    let params = match params {
+        None => None,
+        Some(value) => match value.as_object() {
+            Some(params) => Some(params),
+            None => {
+                return rpc_error(
+                    id.unwrap_or(Value::Null),
+                    StatusCode::BAD_REQUEST,
+                    -32600,
+                    "Invalid JSON-RPC request",
+                    None,
+                );
+            }
+        },
+    };
+    // A JSON-RPC notification (no id) is acknowledged without a body.
+    let Some(id) = id else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+
+    match method {
+        "initialize" => {
+            let requested = params
+                .and_then(|params| params.get("protocolVersion"))
+                .and_then(Value::as_str);
+            let version = requested
+                .filter(|version| LEGACY_PROTOCOL_VERSIONS.contains(version))
+                .unwrap_or(LEGACY_PROTOCOL_VERSIONS[0]);
+            success_response(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": state.server_name,
+                        "version": state.server_version,
+                    }
+                }),
+            )
+        }
+        "ping" => success_response(id, json!({})),
+        "tools/list" => success_response(id, json!({ "tools": state.tools })),
+        "tools/call" => handle_legacy_tool_call(state, id, params).await,
+        _ => rpc_error(id, StatusCode::NOT_FOUND, -32601, "Method not found", None),
+    }
 }
 
 async fn handle_tool_call(
@@ -348,50 +494,84 @@ async fn handle_tool_call(
     id: Value,
     params: &serde_json::Map<String, Value>,
 ) -> Response {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return rpc_error(
-            id,
-            StatusCode::BAD_REQUEST,
-            -32602,
-            "tools/call requires a tool name",
-            None,
-        );
+    let name = match tool_name(&id, params) {
+        Ok(name) => name,
+        Err(error) => return error.into_response(),
     };
-    if name.is_empty() || name.chars().any(char::is_control) {
-        return rpc_error(
-            id,
-            StatusCode::BAD_REQUEST,
-            -32602,
-            "tools/call has an invalid tool name",
-            None,
-        );
-    }
     let Some(header_name) = encoded_or_plain_header(headers, "Mcp-Name") else {
         return header_mismatch(id);
     };
     if header_name != name {
         return header_mismatch(id);
     }
-    if !state.tool_names.contains(name) {
-        return rpc_error(
+    let arguments = match checked_tool_arguments(state, &id, name, params) {
+        Ok(arguments) => arguments,
+        Err(error) => return error.into_response(),
+    };
+    dispatch_tool_result(state, id, name, arguments, false).await
+}
+
+async fn handle_legacy_tool_call(
+    state: &ServerState,
+    id: Value,
+    params: Option<&serde_json::Map<String, Value>>,
+) -> Response {
+    let empty = serde_json::Map::new();
+    let params = params.unwrap_or(&empty);
+    let name = match tool_name(&id, params) {
+        Ok(name) => name,
+        Err(error) => return error.into_response(),
+    };
+    let arguments = match checked_tool_arguments(state, &id, name, params) {
+        Ok(arguments) => arguments,
+        Err(error) => return error.into_response(),
+    };
+    dispatch_tool_result(state, id, name, arguments, true).await
+}
+
+fn tool_name<'a>(
+    id: &Value,
+    params: &'a serde_json::Map<String, Value>,
+) -> Result<&'a str, CallError> {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err(CallError::bad_request(
             id,
-            StatusCode::BAD_REQUEST,
+            -32602,
+            "tools/call requires a tool name",
+        ));
+    };
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(CallError::bad_request(
+            id,
+            -32602,
+            "tools/call has an invalid tool name",
+        ));
+    }
+    Ok(name)
+}
+
+fn checked_tool_arguments(
+    state: &ServerState,
+    id: &Value,
+    name: &str,
+    params: &serde_json::Map<String, Value>,
+) -> Result<Value, CallError> {
+    if !state.tool_names.contains(name) {
+        return Err(CallError::bad_request(
+            id,
             -32602,
             "tools/call names an undeclared tool",
-            None,
-        );
+        ));
     }
     let arguments = match params.get("arguments") {
         None => json!({}),
         Some(value) if value.is_object() => value.clone(),
         Some(_) => {
-            return rpc_error(
+            return Err(CallError::bad_request(
                 id,
-                StatusCode::BAD_REQUEST,
                 -32602,
                 "tools/call arguments must be an object",
-                None,
-            );
+            ));
         }
     };
 
@@ -401,26 +581,59 @@ async fn handle_tool_call(
             .and_then(|arguments| arguments.keys().find(|key| !allowed.contains(*key)))
     {
         let message = undeclared_argument_message(name, key, allowed);
-        return rpc_error(id, StatusCode::BAD_REQUEST, -32602, &message, None);
+        return Err(CallError::bad_request(id, -32602, message));
     }
+    Ok(arguments)
+}
 
+async fn dispatch_tool_result(
+    state: &ServerState,
+    id: Value,
+    name: &str,
+    arguments: Value,
+    legacy: bool,
+) -> Response {
     match (state.dispatch)(name.to_owned(), arguments).await {
-        Ok(value) => success_response(
-            id,
-            json!({
-                "resultType": "complete",
-                "structuredContent": value,
-                "content": [{ "type": "text", "text": value.to_string() }]
-            }),
-        ),
-        Err(message) => success_response(
-            id,
-            json!({
-                "resultType": "complete",
-                "isError": true,
-                "content": [{ "type": "text", "text": message }]
-            }),
-        ),
+        Ok(value) => success_response(id, tool_success_result(value, legacy)),
+        Err(message) => success_response(id, tool_error_result(&message, legacy)),
+    }
+}
+
+fn tool_success_result(value: Value, legacy: bool) -> Value {
+    let text = value.to_string();
+    if legacy {
+        let mut result = serde_json::Map::new();
+        // Older clients reject an array `structuredContent`; the text block
+        // still carries the value, so only object values are duplicated.
+        if value.is_object() {
+            result.insert("structuredContent".to_owned(), value);
+        }
+        result.insert(
+            "content".to_owned(),
+            json!([{ "type": "text", "text": text }]),
+        );
+        Value::Object(result)
+    } else {
+        json!({
+            "resultType": "complete",
+            "structuredContent": value,
+            "content": [{ "type": "text", "text": text }]
+        })
+    }
+}
+
+fn tool_error_result(message: &str, legacy: bool) -> Value {
+    if legacy {
+        json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": message }]
+        })
+    } else {
+        json!({
+            "resultType": "complete",
+            "isError": true,
+            "content": [{ "type": "text", "text": message }]
+        })
     }
 }
 

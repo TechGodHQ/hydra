@@ -18,6 +18,12 @@ than asking each embedded project to invent its own MCP route.
 - Serve `server/discover`, `tools/list`, and `tools/call` from the same
   generated `mcp.json` tool objects and caller-owned dispatch closure used by
   the stdio surface.
+- Serve a JSON-only legacy `initialize` compatibility lane for clients that
+  open with the `2025-11-25`, `2025-06-18`, or `2025-03-26` handshake
+  (`initialize`, notifications, `ping`, `tools/list`, `tools/call`), without
+  adding sessions or SSE responses.
+- Emit the required `2026-07-28` `ttlMs` and `cacheScope` caching hints on
+  `server/discover` and `tools/list`.
 - Add a real local client-to-server acceptance path using the Notes reference
   consumer, plus protocol, security, and manifest-validation coverage.
 - Document the explicit host embedding, origin-policy boundary, and initial
@@ -29,9 +35,9 @@ than asking each embedded project to invent its own MCP route.
   metadata, and consumer business dispatch do not gain transport-specific
   inference or parallel definitions.
 - This change does not add an MCP client library, authentication policy,
-  subscription/SSE delivery, multi-round-trip requests, legacy
-  `initialize`/HTTP+SSE compatibility, sessions, GET/DELETE endpoint support,
-  or AnkiMCP-specific code.
+  subscription/SSE delivery, multi-round-trip requests, the legacy HTTP+SSE
+  transport, sessions, GET/DELETE endpoint support, or AnkiMCP-specific code.
+  The legacy `initialize` lane is JSON-only and stateless.
 - `x-mcp-header` annotations are not silently accepted: this first runtime
   rejects a manifest containing one until Hydra can generate and validate that
   transport-specific contract safely.

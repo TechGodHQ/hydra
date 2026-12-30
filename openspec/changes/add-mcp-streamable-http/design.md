@@ -101,30 +101,40 @@ For every POST, in this order:
    `io.modelcontextprotocol/protocolVersion` and
    `io.modelcontextprotocol/clientCapabilities`, then require the
    `MCP-Protocol-Version` header to match the body version;
-5. support only `2026-07-28`. A matching unsupported version returns HTTP 400
-   with JSON-RPC `UnsupportedProtocolVersionError` (`-32022`) and the one
-   supported version. A missing or mismatched metadata header returns HTTP 400
-   with `HeaderMismatch` (`-32020`);
+5. support `2026-07-28` for modern per-request-framed requests. A matching
+   unsupported version returns HTTP 400 with JSON-RPC
+   `UnsupportedProtocolVersionError` (`-32022`) and the one supported modern
+   version. A missing or mismatched metadata header returns HTTP 400 with
+   `HeaderMismatch` (`-32020`);
 6. require `Mcp-Method` to exactly equal JSON-RPC `method`, and for
    `tools/call`, require `Mcp-Name` to equal `params.name`. `Mcp-Name` supports
    the specification's Base64 sentinel decoding and rejects malformed/control
-   values before comparison.
+   values before comparison;
+7. serve a JSON-only compatibility lane for clients that open with the legacy
+   `initialize` handshake. A request is legacy-framed when its body carries no
+   `io.modelcontextprotocol/protocolVersion` metadata and either the
+   `MCP-Protocol-Version` header names `2025-11-25`, `2025-06-18`, or
+   `2025-03-26`, or the header is absent on `initialize`. Legacy answers use
+   `application/json` only; no `text/event-stream` response is added. The
+   legacy lane does not require the modern metadata, `Mcp-Method`, or
+   `Mcp-Name`.
 
 The implementation may always return `application/json` for these unary
 methods; it does not advertise or implement response-stream subscriptions,
-progress, MRTR, or resumable SSE. Requests without an id are not a supported
-core interaction in this slice and receive a JSON-RPC invalid-request error
-rather than a misleading 202 acceptance.
+progress, MRTR, or resumable SSE. Modernly framed requests without an id
+receive a JSON-RPC invalid-request error rather than a misleading 202
+acceptance; legacy-framed JSON-RPC notifications receive an empty 202.
 
 ### Supported operations
 
 - `server/discover` returns `resultType: "complete"`,
-  `supportedVersions: ["2026-07-28"]`, `capabilities: { "tools": {} }`, and
-  server name/version at
-  `_meta["io.modelcontextprotocol/serverInfo"]`.
-- `tools/list` returns `resultType: "complete"` and the exact generated tools
-  in deterministic manifest order. It does not mutate or filter them by
-  connection state.
+  `supportedVersions: ["2026-07-28"]`, `capabilities: { "tools": {} }`,
+  required caching hints (`ttlMs`, `cacheScope: "public"`), and server
+  name/version at `_meta["io.modelcontextprotocol/serverInfo"]`.
+- `tools/list` returns `resultType: "complete"`, the exact generated tools in
+  deterministic manifest order, and required caching hints (`ttlMs`,
+  `cacheScope: "public"`). It does not mutate or filter them by connection
+  state.
 - `tools/call` requires a declared exact tool name and object arguments
   (omission means an empty object). It invokes the caller's one dispatch
   closure. A successful `Value` becomes both `structuredContent` and the
@@ -132,9 +142,16 @@ rather than a misleading 202 acceptance.
   `resultType: "complete"` tool result with `isError: true`; callers remain
   responsible for returning safe public error text.
 - Other methods, including modernly framed `initialize`, return HTTP 404 with
-  JSON-RPC `-32601`. The error names the supported modern version so a legacy
-  client has an actionable diagnostic; the runtime does not downgrade into
-  legacy session behavior.
+  JSON-RPC `-32601`. The error names the supported modern version; the runtime
+  does not create legacy session behavior.
+- Legacy-framed requests are answered over `application/json` only:
+  `initialize` echoes a requested supported version from `2025-11-25`,
+  `2025-06-18`, and `2025-03-26` (falling back to `2025-11-25`) with the tools
+  capability and server identity and no session id; notifications return an
+  empty 202; `ping` returns an empty result; `tools/list` and `tools/call`
+  work through the same dispatch boundary. Legacy `tools/call` results include
+  `structuredContent` only for object values; the text block always carries
+  the value.
 
 Malformed envelope/parameters use JSON-RPC invalid-request or invalid-params
 errors with HTTP 400. Unknown methods use HTTP 404 with `-32601`. All
@@ -154,15 +171,22 @@ No AnkiMCP source or dependency enters Hydra.
 
 Runtime tests cover construction validation, Origin rejection, media headers,
 JSON-RPC envelope validation, metadata/header mismatch, unsupported version,
-legacy-method rejection, method/name matching, tool execution result/error
-shapes, POST-only behavior, and the absence of session state.
+modernly framed `initialize` rejection, legacy `initialize` negotiation for
+all three served revisions, legacy notification/ping/list/call behavior,
+legacy object-only `structuredContent`, modern caching hints, method/name
+matching, tool execution result/error shapes, POST-only behavior, and the
+absence of session state.
 
 The Notes integration test starts a real loopback Axum listener and uses a
 small independent MCP HTTP client fixture to send the full modern metadata and
 headers through `server/discover`, `tools/list`, and a declared `tools/call`.
 It asserts that generated tool objects are unchanged, the call reaches the
 same Notes dispatch implementation, and no session header is minted. This is
-agent/consumer evidence, not merely a router unit test.
+agent/consumer evidence, not merely a router unit test. A second real-loopback
+fixture in the runtime crate reproduces a Claude-style connector opening:
+`initialize` with `protocolVersion: "2025-11-25"` and no
+`io.modelcontextprotocol/protocolVersion` metadata, then `tools/list`, then
+`tools/call` against a tool that returns an array.
 
 The full Hydra gate remains build, tests, strict Clippy, fmt, both reference
 example codegen checks, Creed diff, and `git diff --check`.
