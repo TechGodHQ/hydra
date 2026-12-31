@@ -634,15 +634,30 @@ from the file.
 
 ## Releases & versioning
 
-**Status: [v0.4.2](https://github.com/TechGodHQ/hydra/releases/tag/v0.4.2) is
-published.** Its signed annotated tag object is `027388a07d8965b7586803b5756a1f1eaa473199`
-and peels to the exact release target
-`98995568fc7e80c54f82d8e4c95ad6fce9681ac8`; all six workspace packages are
-aligned with `0.4.2`. The public release is non-draft, non-prerelease and the
-latest release. Hydra is **not** published to crates.io or npm. Per-release
-contents with exact merge commits live in [CHANGELOG.md](CHANGELOG.md); the
-per-repository consumer and `Operation`/`GenerateConfig` literal inventory is in
+**Status: v0.4.3 is prepared for release at workspace version `0.4.3`.** The
+signed annotated tag `v0.4.3` targets the preparation merge commit on `main`,
+and the public release is non-draft and non-prerelease; all six workspace
+packages are aligned with `0.4.3`. Hydra is **not** published to crates.io or
+npm. Per-release contents with exact merge commits live in
+[CHANGELOG.md](CHANGELOG.md); the per-repository consumer and
+`Operation`/`GenerateConfig` literal inventory is in
 [docs/consumer-compatibility.md](docs/consumer-compatibility.md).
+
+### v0.4.3 release contents
+
+The `v0.4.3` release carries the legacy `initialize` compatibility in
+`hydra-mcp-http`, the `ttlMs`/`cacheScope` hints on `server/discover` and
+`tools/list`, the opt-in typed request context, the pinned Rust toolchain and
+the v0.4.2 release-documentation reconciliation. Its exact merged inputs are:
+
+- #46 HYDRA-47 — `4a5b3a0a49bf86a47f0a8eb706b9102e9d603b0f`, opt-in typed
+  request-context seam for generated HTTP handlers.
+- #47 HYDRA-49 — `faa2db2a5b74c23773553bcc461dc0631c1c97c7`, README and
+  CHANGELOG reconciliation with the live `v0.4.2` tag and release.
+- #49 HYDRA-54 — `f7ad350b818315eb8e2a759368e52f651faf42ea`, Rust toolchain
+  pinned to `1.101.0` with a CI drift guard.
+- #48 HYDRA-52 — `ff142dab88bb47f501e8141e95f1c25ab64895f8`, legacy MCP
+  `initialize` clients and modern caching hints.
 
 ### v0.4.2 release contents
 

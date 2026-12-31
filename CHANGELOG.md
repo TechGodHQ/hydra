@@ -11,10 +11,15 @@ immutable signed tag. Consumers pin git tags, not registry versions.
 See [`docs/consumer-compatibility.md`](docs/consumer-compatibility.md) for the
 per-repository consumer and `Operation`/`GenerateConfig` literal inventory.
 
-## Unreleased
+## v0.4.3
+
+Prepared at workspace version `0.4.3`. The signed annotated tag `v0.4.3`
+targets this preparation's merge commit on `main`, and the public,
+non-draft, non-prerelease GitHub release carries this entry. Not published to
+crates.io or npm.
 
 Changes merged to `main` after the `v0.4.2` release target
-(`98995568fc7e80c54f82d8e4c95ad6fce9681ac8`).
+(`98995568fc7e80c54f82d8e4c95ad6fce9681ac8`):
 
 - #46 HYDRA-47 — `4a5b3a0a49bf86a47f0a8eb706b9102e9d603b0f`, opt-in typed
   request-context seam for generated HTTP handlers: a defaulted
@@ -26,6 +31,27 @@ Changes merged to `main` after the `v0.4.2` release target
   the consumer-mapped response path with no dispatch call. `examples/notes`
   opts in `create_note` and `ingest_batch`. Definitions and configs without the
   table regenerate byte-identically.
+- #47 HYDRA-49 — `faa2db2a5b74c23773553bcc461dc0631c1c97c7`, README and
+  CHANGELOG reconciled with the live `v0.4.2` tag and release: the release
+  status block names `v0.4.2` with its tag object and exact peel target, the
+  CHANGELOG is retitled `v0.4.2 — 2026-12-26` and the stale
+  unauthorised/unpublished preface is removed.
+- #49 HYDRA-54 — `f7ad350b818315eb8e2a759368e52f651faf42ea`, the root
+  `rust-toolchain.toml` pins channel `1.101.0` with `clippy` and `rustfmt`;
+  both CI jobs install exactly that channel and fail if the installed compiler
+  diverges, and the README Toolchain note names the file as the single source
+  of truth.
+- #48 HYDRA-52 — `ff142dab88bb47f501e8141e95f1c25ab64895f8`, `hydra-mcp-http`
+  serves clients that open with `initialize` at MCP `2025-11-25`, `2025-06-18`
+  or `2025-03-26` beside `2026-07-28`; legacy answers are JSON-only with no
+  sessions and no SSE, and modern `server/discover` and `tools/list` results
+  carry `ttlMs: 0` and `cacheScope: "public"`.
+
+Consumer notes: `server/discover` and `tools/list` now carry `ttlMs` and
+`cacheScope`, and clients that open with `initialize` at a legacy revision are
+served. Consumers still on `v0.4.0` or `v0.4.1` also pick up the `v0.4.2`
+rejection of undeclared inputs (HYDRA-42), so they have to regenerate their
+HTTP output.
 
 ## v0.4.2 — 2026-12-26
 
